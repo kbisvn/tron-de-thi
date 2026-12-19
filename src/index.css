@@ -1,0 +1,259 @@
+@import "tailwindcss";
+
+@theme {
+  --font-serif: 'Noto Serif', 'Times New Roman', Times, 'Nimbus Roman No9 L', serif;
+}
+
+@layer base {
+  body {
+    font-family: 'Be Vietnam Pro', 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+  }
+}
+
+/* Exam and Serif Typography - Default to Times New Roman/Serif for exam text while preserving KaTeX math fonts */
+.font-serif,
+.exam-sheet-font,
+#printable-exam-sheet {
+  font-family: 'Noto Serif', 'Times New Roman', Times, 'Nimbus Roman No9 L', serif;
+}
+
+/* Strictly isolate KaTeX fonts from being overwritten by serif fonts */
+.katex,
+.katex * {
+  font-family: KaTeX_Main, KaTeX_Math, KaTeX_Size1, KaTeX_Size2, KaTeX_Size3, KaTeX_Size4, KaTeX_AMS, KaTeX_Caligraphic, KaTeX_Fraktur, KaTeX_SansSerif, KaTeX_Script, KaTeX_Typewriter, serif !important;
+}
+
+/* KaTeX custom sizing adjustments for Vietnamese text flow */
+.katex-rendered-content .katex {
+  font-size: 1.05em;
+}
+
+.katex-display {
+  margin: 0.4em 0 !important;
+}
+
+/* Fix KaTeX superscripts and subscripts sizing:
+   Ensure subscripts and superscripts are properly scaled (72% standard) and never match normal text size */
+.katex .sizing.reset-size6.size3,
+.katex .sizing.reset-size6.size3 .mord,
+.katex .fontsize-ensurer.reset-size6.size3,
+.katex .reset-size6.size3,
+.katex .msupsub .sizing.size3,
+.katex .msupsub .mtight {
+  font-size: 0.72em !important;
+  line-height: 1 !important;
+}
+
+.katex .sizing.reset-size6.size2,
+.katex .sizing.reset-size6.size2 .mord,
+.katex .fontsize-ensurer.reset-size6.size2 {
+  font-size: 0.62em !important;
+  line-height: 1 !important;
+}
+
+.katex .sizing.reset-size6.size1,
+.katex .sizing.reset-size6.size1 .mord,
+.katex .fontsize-ensurer.reset-size6.size1 {
+  font-size: 0.52em !important;
+  line-height: 1 !important;
+}
+
+/* Fix vertical alignment for superscript and subscript */
+.katex .msupsub {
+  text-align: left;
+}
+
+/* Ensure MathML is hidden so it never leaks or doubles in display/print */
+.katex .katex-mathml {
+  clip: rect(1px, 1px, 1px, 1px) !important;
+  border: 0 !important;
+  height: 1px !important;
+  overflow: hidden !important;
+  padding: 0 !important;
+  position: absolute !important;
+  width: 1px !important;
+}
+
+/* Print Optimization for Exam Papers */
+@media print {
+  html,
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+    font-family: 'Noto Serif', 'Times New Roman', Times, 'Nimbus Roman No9 L', serif !important;
+    height: auto !important;
+    min-height: 0 !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: visible !important;
+  }
+
+  /* Reset layout constraints so document flows naturally across pages */
+  #root,
+  main,
+  section,
+  .exam-sheet-outer-container,
+  div {
+    overflow: visible !important;
+    height: auto !important;
+    max-height: none !important;
+  }
+
+  /* Force full width on print section */
+  section {
+    width: 100% !important;
+    max-width: 100% !important;
+    display: block !important;
+    flex: none !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+
+  /* Hide all app chrome, left sidebar, toolbars, buttons, modals */
+  header,
+  nav,
+  button,
+  aside,
+  .no-print,
+  .print\:hidden,
+  [data-print-hide="true"],
+  .exam-toolbar {
+    display: none !important;
+    visibility: hidden !important;
+    height: 0 !important;
+    width: 0 !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    border: none !important;
+  }
+
+  #printable-exam-sheet {
+    display: block !important;
+    position: static !important;
+    width: 100% !important;
+    max-width: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    box-shadow: none !important;
+    border: none !important;
+    background: transparent !important;
+    font-size: var(--exam-font-size, 12pt) !important;
+    line-height: var(--exam-line-height, 1.5) !important;
+  }
+
+  #printable-matrix-sheet {
+    display: block !important;
+    position: static !important;
+    width: 100% !important;
+    max-width: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    box-shadow: none !important;
+    border: none !important;
+    background: transparent !important;
+    color: #000000 !important;
+  }
+
+  #printable-matrix-sheet table {
+    width: 100% !important;
+    border-collapse: collapse !important;
+    border: 1pt solid #000000 !important;
+    page-break-inside: auto !important;
+  }
+
+  #printable-matrix-sheet th,
+  #printable-matrix-sheet td {
+    border: 0.5pt solid #000000 !important;
+    color: #000000 !important;
+    page-break-inside: avoid !important;
+  }
+
+  #printable-matrix-sheet tr {
+    page-break-inside: avoid !important;
+  }
+
+  #printable-exam-sheet,
+  #printable-exam-sheet .question-render-item,
+  #printable-exam-sheet .question-render-item > div,
+  #printable-exam-sheet .question-cluster-box,
+  #printable-exam-sheet .katex-rendered-content,
+  #printable-exam-sheet .exam-choice-container,
+  #printable-exam-sheet p {
+    font-size: var(--exam-font-size, 12pt) !important;
+    line-height: var(--exam-line-height, 1.5) !important;
+  }
+
+  .question-render-item {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+    margin-bottom: var(--exam-question-gap, 12pt) !important;
+  }
+
+  /* Two-column layout in print */
+  .print-two-columns {
+    column-count: 2 !important;
+    column-gap: 6mm !important;
+    column-rule: 0.5pt solid #d1d5db !important;
+  }
+
+  .print-two-columns > * {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  /* Image scaling in print */
+  img {
+    max-width: 100% !important;
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  .super-paper-saver img {
+    max-height: 180px !important;
+    object-fit: contain !important;
+  }
+
+  .super-paper-saver .exam-header-container {
+    margin-bottom: 2pt !important;
+    padding-bottom: 2pt !important;
+  }
+}
+
+/* Inline WYSIWYG Editor Images (MathType & Illustration) */
+.exam-editor-img {
+  display: inline-block;
+  vertical-align: middle;
+  height: auto;
+  max-height: 2.2em;
+  margin: 1px 3px;
+  padding: 1px 3px;
+  border-radius: 4px;
+  cursor: pointer;
+  user-select: all;
+  transition: all 0.15s ease-in-out;
+}
+
+.exam-editor-img.is-mathtype {
+  background-color: #faf5ff;
+  border: 1.5px solid #c084fc;
+}
+
+.exam-editor-img.is-mathtype:hover {
+  background-color: #f3e8ff;
+  border-color: #9333ea;
+  box-shadow: 0 1px 4px rgba(147, 51, 234, 0.25);
+}
+
+.exam-editor-img.is-illustration {
+  background-color: #ecfdf5;
+  border: 2px solid #10b981;
+  max-height: 3.5em;
+  box-shadow: 0 1px 3px rgba(16, 185, 129, 0.2);
+}
+
+.exam-editor-img.is-illustration:hover {
+  background-color: #d1fae5;
+  border-color: #059669;
+  box-shadow: 0 2px 5px rgba(5, 150, 105, 0.3);
+}
