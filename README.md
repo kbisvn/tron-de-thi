@@ -23,6 +23,9 @@ bun run build && bun run start                      # production, cần đủ bi
 
 Chỉ tài khoản Google Workspace có email `@kbis.edu.vn` hoặc tên miền con (`@*.kbis.edu.vn`). Mã nguồn: `server/auth.ts`.
 
+Khi chưa cấu hình Google, email trong `ADMIN_EMAILS` vào được bằng mã dùng một lần ghi ở nhật ký máy chủ
+(Coolify, Runtime Logs). Lối này tự tắt khi đã có `GOOGLE_CLIENT_ID` và `GOOGLE_CLIENT_SECRET`.
+
 ## Công thức
 
 | Nguồn trong tệp | Cách đổi sang LaTeX |

@@ -6,7 +6,8 @@ import express, { NextFunction, Request, Response, Express } from "express";
  * Phiên đăng nhập nằm trong cookie đã ký HMAC, máy chủ không lưu dữ liệu người dùng.
  *
  * Biến môi trường: GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, SESSION_SECRET, APP_URL,
- * ALLOWED_EMAIL_DOMAINS (mặc định kbis.edu.vn, gồm cả tên miền con).
+ * ALLOWED_EMAIL_DOMAINS (mặc định kbis.edu.vn, gồm cả tên miền con),
+ * ADMIN_EMAILS (email được vào bằng mã dùng một lần trong nhật ký máy chủ khi CHƯA cấu hình Google).
  */
 export interface SessionUser {
   email: string;
@@ -62,20 +63,41 @@ export function safeReturnPath(value: unknown): string {
 const escapeHtml = (s: string) =>
   s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 
-function loginPage(domains: string[], next: string, error?: string): string {
+type LoginStep = "google" | "admin-email" | "admin-code";
+
+function loginBody(step: LoginStep, domains: string[], next: string): string {
+  const hidden = `<input type="hidden" name="next" value="${escapeHtml(next)}">`;
+  if (step === "admin-email") {
+    return `<p>Đăng nhập Google chưa được cấu hình. Quản trị viên có thể vào bằng mã dùng một lần.</p>
+<form method="post" action="/auth/admin/start">${hidden}<label for="email">Email quản trị</label>
+<input id="email" name="email" type="email" required autofocus autocomplete="email">
+<button>Tạo mã đăng nhập</button></form>`;
+  }
+  if (step === "admin-code") {
+    return `<p>Nếu email đúng là quản trị viên, mã đã được ghi vào nhật ký máy chủ: Coolify, ứng dụng kbis-tron-de-thi, mục Runtime Logs. Mã có hiệu lực 10 phút.</p>
+<form method="post" action="/auth/admin/verify">${hidden}<label for="code">Mã đăng nhập</label>
+<input id="code" name="code" required autofocus autocomplete="one-time-code" spellcheck="false">
+<button>Đăng nhập</button></form>`;
+  }
+  return `<p>Đăng nhập bằng email ${domains.map((d) => `@${escapeHtml(d)}`).join(", ")}.</p>
+<a class="btn" href="/auth/google?next=${encodeURIComponent(next)}">Đăng nhập bằng Google</a>`;
+}
+
+function loginPage(step: LoginStep, domains: string[], next: string, error?: string): string {
   return `<!doctype html><html lang="vi"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Đăng nhập – Trộn đề thi KBIS</title>
 <style>
 *{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#f5f5f4;color:#1c1917;font:16px/1.5 system-ui,"Segoe UI",Roboto,sans-serif;padding:16px}
 main{background:#fff;border:1px solid #e7e5e4;border-radius:16px;padding:32px;max-width:400px;width:100%}
 h1{font-size:22px;margin:0 0 4px}p{margin:0 0 20px;color:#57534e}
-a.btn{display:block;text-align:center;background:#1c1917;color:#fff;text-decoration:none;font-weight:600;padding:12px;border-radius:10px}
-a.btn:hover{background:#44403c}a.btn:focus-visible{outline:3px solid #f59e0b;outline-offset:2px}
+label{display:block;font-weight:600;margin-bottom:6px}
+input{width:100%;font:inherit;padding:10px 12px;border:1px solid #a8a29e;border-radius:10px;margin-bottom:12px}
+a.btn,button{display:block;width:100%;border:0;cursor:pointer;font:inherit;text-align:center;background:#1c1917;color:#fff;text-decoration:none;font-weight:600;padding:12px;border-radius:10px}
+a.btn:hover,button:hover{background:#44403c}a.btn:focus-visible,button:focus-visible,input:focus-visible{outline:3px solid #f59e0b;outline-offset:2px}
 .err{background:#fef2f2;color:#991b1b;border:1px solid #fecaca;border-radius:10px;padding:10px 12px}
 </style></head><body><main><h1>Trộn đề thi KBIS</h1>
-<p>Đăng nhập bằng email ${domains.map((d) => `@${escapeHtml(d)}`).join(", ")}.</p>
 ${error ? `<p class="err" role="alert">${escapeHtml(error)}</p>` : ""}
-<a class="btn" href="/auth/google?next=${encodeURIComponent(next)}">Đăng nhập bằng Google</a></main></body></html>`;
+${loginBody(step, domains, next)}</main></body></html>`;
 }
 
 export function setupAuth(app: Express): void {
@@ -97,13 +119,19 @@ export function setupAuth(app: Express): void {
   }
   if (production && !/^https?:\/\//.test(appUrl)) throw new Error("Thiếu APP_URL, ví dụ https://quiz.kbis.edu.vn");
 
+  const adminEmails = (process.env.ADMIN_EMAILS || "")
+    .split(",").map((e) => e.trim().toLowerCase()).filter((e) => isAllowedEmail(e, domains));
+  const googleReady = !!(clientId && clientSecret);
+  const adminMode = !googleReady && adminEmails.length > 0;
+  const firstStep: LoginStep = adminMode ? "admin-email" : "google";
+
   const secure = appUrl.startsWith("https://");
   const redirectUri = `${appUrl}/auth/google/callback`;
   const cookie = (maxAge: number) => ({
     httpOnly: true, secure, sameSite: "lax" as const, path: "/", maxAge: maxAge * 1000,
   });
   const fail = (res: Response, status: number, message: string, next = "/") =>
-    res.status(status).type("html").send(loginPage(domains, next, message));
+    res.status(status).type("html").send(loginPage(firstStep, domains, next, message));
 
   const router = express.Router();
   router.use((_req, res, next) => {
@@ -115,12 +143,48 @@ export function setupAuth(app: Express): void {
 
   router.get("/login", (req, res) => {
     res.setHeader("Cache-Control", "no-store");
-    res.type("html").send(loginPage(domains, safeReturnPath(req.query.next)));
+    res.type("html").send(loginPage(firstStep, domains, safeReturnPath(req.query.next)));
   });
+
+  // --- Vào tạm bằng mã trong nhật ký máy chủ, tự tắt khi đã cấu hình Google ---
+  if (adminMode) {
+    const form = express.urlencoded({ extended: false, limit: "2kb" });
+    let pending: { email: string; code: string; expires: number } | null = null;
+    const normalize = (v: unknown) => String(v || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+    const sha = (v: string) => crypto.createHash("sha256").update(v).digest();
+
+    router.post("/auth/admin/start", form, (req, res) => {
+      const email = String(req.body?.email || "").trim().toLowerCase();
+      // Còn mã hiệu lực thì không tạo mới, để người lạ không làm hỏng mã hay làm đầy nhật ký
+      const live = pending && pending.expires > Date.now() && pending.email === email;
+      if (adminEmails.includes(email) && !live) {
+        const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+        const code = Array.from({ length: 12 }, () => alphabet[crypto.randomInt(alphabet.length)]).join("");
+        pending = { email, code, expires: Date.now() + 10 * 60 * 1000 };
+        console.log(`[ĐĂNG NHẬP QUẢN TRỊ] Mã cho ${email}: ${code.match(/.{4}/g)!.join("-")} (10 phút, dùng một lần)`);
+      }
+      res.setHeader("Cache-Control", "no-store");
+      res.type("html").send(loginPage("admin-code", domains, safeReturnPath(req.body?.next)));
+    });
+
+    router.post("/auth/admin/verify", form, (req, res) => {
+      const next = safeReturnPath(req.body?.next);
+      res.setHeader("Cache-Control", "no-store");
+      const ok = pending && pending.expires > Date.now() &&
+        crypto.timingSafeEqual(sha(pending.code), sha(normalize(req.body?.code)));
+      if (!pending || !ok) {
+        return res.status(403).type("html").send(loginPage("admin-code", domains, next, "Mã không đúng hoặc đã hết hạn."));
+      }
+      const user: SessionUser = { email: pending.email, name: pending.email };
+      pending = null;
+      res.cookie(SESSION_COOKIE, sign(user, secret, SESSION_SECONDS), cookie(SESSION_SECONDS));
+      res.redirect(303, next);
+    });
+  }
 
   router.get("/auth/google", (req, res) => {
     const next = safeReturnPath(req.query.next);
-    if (!clientId || !clientSecret) {
+    if (!googleReady) {
       return fail(res, 503, "Máy chủ chưa được cấu hình đăng nhập Google. Vui lòng báo bộ phận CNTT.", next);
     }
     const flow = {
