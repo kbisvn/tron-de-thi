@@ -8,6 +8,7 @@ import ImportExamModal, {
   MatrixPredictionResult,
   ScorePredictionResult,
 } from './components/ImportExamModal';
+import ShuffleExamModal from './components/ShuffleExamModal';
 import { exportMatrixToDocx } from './utils/docxExporter';
 import {
   FileSpreadsheet,
@@ -45,9 +46,10 @@ export default function App() {
     renumberQuestionList(buildQuestionsFromRawTexts(SAMPLE_EXAMS[0].rawQuestions))
   );
 
-  // Header & Import modal states
+  // Header, Import & Shuffle modal states
   const [isHeaderModalOpen, setIsHeaderModalOpen] = useState(false);
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
+  const [isShuffleModalOpen, setIsShuffleModalOpen] = useState(false);
   const [isExportingWord, setIsExportingWord] = useState(false);
 
   // Side-by-side workspace state (Annotated Exam Paper + Matrix Table)
@@ -469,6 +471,57 @@ export default function App() {
     );
   };
 
+  // Batch apply AI-normalized question structure (stem + choices + format + selectionMode)
+  const handleBatchUpdateNormalized = (
+    updates: Array<{
+      id: string;
+      isObjective: boolean;
+      questionFormat: 'Trắc nghiệm' | 'Đúng/Sai' | 'Trả lời ngắn' | 'Tự luận';
+      selectionMode: 'single' | 'multiple';
+      stem: string;
+      choices: Array<{ key: string; text: string }>;
+    }>
+  ) => {
+    const map = new Map(updates.map((u) => [u.id, u]));
+    setQuestions((prev) =>
+      prev.map((q) => {
+        const hit = map.get(q.id);
+        if (!hit) return q;
+        const baseMatrix = q.matrix || {
+          topic: 'Chuyên đề chung',
+          itemTypeDescription: '',
+          assessmentObjective: '',
+          level: 'NB' as const,
+          grade: headerConfig.subjectAndGrade.match(/\d+/)?.[0] || '9',
+          questionFormat: hit.questionFormat,
+          score: 0.25,
+        };
+        if (!hit.isObjective || hit.choices.length < 2) {
+          return {
+            ...q,
+            matrix: { ...baseMatrix, questionFormat: hit.questionFormat },
+          };
+        }
+        const allowedKeys = new Set(hit.choices.map((c) => c.key));
+        const filteredAnswers = (q.correctAnswers || []).filter((k) =>
+          allowedKeys.has(k)
+        );
+        return {
+          ...q,
+          cleanedQuestionText: hit.stem,
+          choices: hit.choices,
+          selectionMode: hit.selectionMode,
+          correctAnswers: filteredAnswers,
+          questionType: 'trac_nghiem',
+          matrix: {
+            ...baseMatrix,
+            questionFormat: hit.questionFormat,
+          },
+        };
+      })
+    );
+  };
+
   // Quick export Matrix to Word
   const handleQuickExportWord = async () => {
     try {
@@ -624,7 +677,9 @@ export default function App() {
                 onDeleteRow={handleDeleteRow}
                 onEditHeader={() => setIsHeaderModalOpen(true)}
                 onOpenImportModal={() => setIsImportModalOpen(true)}
+                onOpenShuffleModal={() => setIsShuffleModalOpen(true)}
                 onBatchUpdateAnswers={handleBatchUpdateAnswers}
+                onBatchUpdateNormalized={handleBatchUpdateNormalized}
               />
             </div>
           )}
@@ -686,6 +741,14 @@ export default function App() {
         onApplyStructure={handleApplyImportStructure}
         onApplyMatrixPredictions={handleApplyImportMatrix}
         onApplyScores={handleApplyImportScores}
+      />
+
+      {/* Shuffle Exam Modal */}
+      <ShuffleExamModal
+        isOpen={isShuffleModalOpen}
+        onClose={() => setIsShuffleModalOpen(false)}
+        headerConfig={headerConfig}
+        questions={questions}
       />
     </div>
   );

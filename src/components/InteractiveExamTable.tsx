@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import katex from 'katex';
-import { Maximize2, MoveHorizontal, Columns, RotateCcw, Minus, Plus } from 'lucide-react';
+import { Maximize2, MoveHorizontal, MoveVertical, Columns, RotateCcw, Minus, Plus } from 'lucide-react';
 import { ImageSetting, QuestionItem } from '../types';
 import { normalizeVietnameseText } from '../utils/vietnameseNormalizer';
 import { standardizeMathExpression } from '../utils/latexStandardizer';
@@ -14,6 +14,8 @@ interface InteractiveExamTableProps {
   imageSettings?: Record<number, ImageSetting>;
   savedColumnWidths?: number[];
   savedTableColumnWidths?: Record<number, number[]>;
+  savedRowHeights?: number[];
+  savedTableRowHeights?: Record<number, number[]>;
   onUpdateQuestion?: (id: string, partial: Partial<QuestionItem>) => void;
   isPrintMode?: boolean;
 }
@@ -27,6 +29,8 @@ export const InteractiveExamTable: React.FC<InteractiveExamTableProps> = ({
   imageSettings = {},
   savedColumnWidths,
   savedTableColumnWidths,
+  savedRowHeights,
+  savedTableRowHeights,
   onUpdateQuestion,
   isPrintMode = false,
 }) => {
@@ -145,13 +149,43 @@ export const InteractiveExamTable: React.FC<InteractiveExamTableProps> = ({
     persistColumnWidths(newWidths);
   };
 
-  // Reset to equal column widths
+  // Row heights state (0 = auto)
+  const [rowHeights, setRowHeights] = useState<number[]>(() =>
+    savedRowHeights && savedRowHeights.length > 0 ? savedRowHeights : []
+  );
+  const [resizingRowIndex, setResizingRowIndex] = useState<number | null>(null);
+  const [dragLiveRowHeight, setDragLiveRowHeight] = useState<number | null>(null);
+  const dragStartYRef = useRef<number>(0);
+  const initialRowHeightRef = useRef<number>(36);
+
+  useEffect(() => {
+    if (savedRowHeights && Array.isArray(savedRowHeights)) {
+      setRowHeights(savedRowHeights);
+    } else {
+      setRowHeights([]);
+    }
+  }, [savedRowHeights]);
+
+  // Reset to equal column widths and auto row heights
   const handleResetEqualWidths = () => {
     const equalWidth = Math.floor(100 / columnCount);
     const arr = Array(columnCount).fill(equalWidth);
     const rem = 100 - equalWidth * columnCount;
     if (rem > 0) arr[arr.length - 1] += rem;
-    persistColumnWidths(arr);
+    setColumnWidths(arr);
+    setRowHeights([]);
+    if (onUpdateQuestion && questionId) {
+      onUpdateQuestion(questionId, {
+        tableColumnWidths: {
+          ...(savedTableColumnWidths || {}),
+          [tableIndex]: arr,
+        },
+        tableRowHeights: {
+          ...(savedTableRowHeights || {}),
+          [tableIndex]: [],
+        },
+      });
+    }
   };
 
   // Dragging state for column divider resizing
@@ -160,6 +194,61 @@ export const InteractiveExamTable: React.FC<InteractiveExamTableProps> = ({
   const tableRef = useRef<HTMLTableElement>(null);
   const dragStartXRef = useRef<number>(0);
   const initialColWidthsRef = useRef<number[]>([]);
+
+  // Handle row bottom border mouse down to resize row height
+  const handleRowResizeMouseDown = (rowIdx: number, e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+
+    const trEl = (e.currentTarget as HTMLElement).closest('tr');
+    const measuredHeight = trEl ? Math.round(trEl.getBoundingClientRect().height) : 36;
+    const startH = rowHeights[rowIdx] && rowHeights[rowIdx] > 0 ? rowHeights[rowIdx] : measuredHeight;
+
+    dragStartYRef.current = e.clientY;
+    initialRowHeightRef.current = startH;
+    setResizingRowIndex(rowIdx);
+    setDragLiveRowHeight(startH);
+
+    let latestHeight = startH;
+
+    const onMouseMove = (moveEvent: MouseEvent) => {
+      const deltaY = moveEvent.clientY - dragStartYRef.current;
+      const nextH = Math.max(26, Math.min(260, Math.round(initialRowHeightRef.current + deltaY)));
+      latestHeight = nextH;
+      setDragLiveRowHeight(nextH);
+      setRowHeights((prev) => {
+        const next = [...prev];
+        while (next.length <= rowIdx) next.push(0);
+        next[rowIdx] = nextH;
+        return next;
+      });
+    };
+
+    const onMouseUp = () => {
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onMouseUp);
+      setResizingRowIndex(null);
+      setDragLiveRowHeight(null);
+
+      setRowHeights((prev) => {
+        const finalHeights = [...prev];
+        while (finalHeights.length <= rowIdx) finalHeights.push(0);
+        finalHeights[rowIdx] = latestHeight;
+        if (onUpdateQuestion && questionId) {
+          onUpdateQuestion(questionId, {
+            tableRowHeights: {
+              ...(savedTableRowHeights || {}),
+              [tableIndex]: finalHeights,
+            },
+          });
+        }
+        return finalHeights;
+      });
+    };
+
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', onMouseUp);
+  };
 
   // Handle column separator mouse down
   const handleColResizeMouseDown = (colIdx: number, e: React.MouseEvent) => {
@@ -416,16 +505,16 @@ export const InteractiveExamTable: React.FC<InteractiveExamTableProps> = ({
           <div className="flex items-center gap-2">
             <span className="text-[11px] text-stone-500 flex items-center gap-1">
               <MoveHorizontal className="w-3 h-3 text-stone-400" />
-              <span>Hoặc kéo vạch giữa các cột</span>
+              <span>Kéo vạch cột hoặc biên dưới hàng</span>
             </span>
             <button
               type="button"
               onClick={handleResetEqualWidths}
               className="flex items-center gap-1 px-2 py-0.5 rounded bg-white hover:bg-stone-100 border border-stone-200 text-stone-700 text-[11px] font-medium cursor-pointer transition-colors shadow-2xs"
-              title="Đặt lại độ rộng các cột chia đều nhau"
+              title="Đặt lại độ rộng các cột chia đều nhau và chiều cao hàng tự động"
             >
               <RotateCcw className="w-3 h-3 text-stone-500" />
-              <span>Chia đều</span>
+              <span>Đặt lại</span>
             </button>
           </div>
         </div>
@@ -437,6 +526,14 @@ export const InteractiveExamTable: React.FC<InteractiveExamTableProps> = ({
           <MoveHorizontal className="w-3.5 h-3.5 text-amber-400" />
           <span>
             Cột {resizingColIndex + 1}: {dragLiveWidths[resizingColIndex]}% | Cột {resizingColIndex + 2}: {dragLiveWidths[resizingColIndex + 1]}%
+          </span>
+        </div>
+      )}
+      {resizingRowIndex !== null && dragLiveRowHeight !== null && (
+        <div className="no-print fixed top-12 left-1/2 -translate-x-1/2 px-3 py-1 bg-stone-900 text-white text-xs font-mono font-bold rounded-full shadow-xl z-50 flex items-center gap-2 animate-pulse">
+          <MoveVertical className="w-3.5 h-3.5 text-sky-400" />
+          <span>
+            Hàng {resizingRowIndex + 1}: {dragLiveRowHeight}px
           </span>
         </div>
       )}
@@ -464,8 +561,14 @@ export const InteractiveExamTable: React.FC<InteractiveExamTableProps> = ({
             const isHeader = isHeaderRow && rIdx === 0;
             const CellTag = isHeader ? 'th' : 'td';
 
+            const customRowH = rowHeights[rIdx] && rowHeights[rIdx] > 0 ? rowHeights[rIdx] : undefined;
+
             return (
-              <tr key={rIdx} className="hover:bg-amber-50/15 transition-colors">
+              <tr
+                key={rIdx}
+                className="hover:bg-amber-50/15 transition-colors"
+                style={{ height: customRowH ? `${customRowH}px` : undefined }}
+              >
                 {row.map((cellText, cIdx) => (
                   <CellTag
                     key={cIdx}
@@ -477,6 +580,7 @@ export const InteractiveExamTable: React.FC<InteractiveExamTableProps> = ({
                       padding: '6px 8px',
                       wordBreak: 'break-word',
                       verticalAlign: 'middle',
+                      height: customRowH ? `${customRowH}px` : undefined,
                     }}
                   >
                     {renderCellContent(cellText)}
@@ -497,6 +601,27 @@ export const InteractiveExamTable: React.FC<InteractiveExamTableProps> = ({
                             resizingColIndex === cIdx
                               ? 'bg-amber-600 shadow-xs'
                               : 'bg-stone-300 group-hover/resizer:bg-amber-500'
+                          }`}
+                        />
+                      </div>
+                    )}
+
+                    {/* Resizable Row Divider on Bottom Edge */}
+                    {!isPrintMode && (
+                      <div
+                        onMouseDown={(e) => handleRowResizeMouseDown(rIdx, e)}
+                        className={`no-print absolute left-0 right-0 -bottom-1.5 h-2.5 z-20 cursor-row-resize group/rowresizer flex items-center justify-center select-none transition-colors ${
+                          resizingRowIndex === rIdx
+                            ? 'bg-sky-500/35'
+                            : 'hover:bg-sky-500/20'
+                        }`}
+                        title="Kéo lên/xuống để chỉnh chiều cao hàng"
+                      >
+                        <div
+                          className={`h-0.5 w-full transition-colors ${
+                            resizingRowIndex === rIdx
+                              ? 'bg-sky-600 shadow-xs'
+                              : 'bg-transparent group-hover/rowresizer:bg-sky-500'
                           }`}
                         />
                       </div>

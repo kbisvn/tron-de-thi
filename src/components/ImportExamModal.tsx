@@ -17,6 +17,10 @@ import {
 import { ExamHeaderConfig, QuestionItem, QuestionMatrixData } from '../types';
 import { parseDocxFile } from '../utils/docxParser';
 import { normalizeVietnameseText } from '../utils/vietnameseNormalizer';
+import {
+  classifyExamImages,
+  ensureRasterPngForOcr,
+} from '../utils/formulaImageClassifier';
 
 export interface ImportedStructureItem {
   id: string;
@@ -71,6 +75,9 @@ interface PipelineContext {
   scoreTotal: number;
   scoreScaleUsed: 10 | 100;
   scoreRationale: string;
+  ocrFormulaCount?: number;
+  keptIllustrationCount?: number;
+  usedFallback?: boolean;
 }
 
 const ACCEPTED_EXTENSIONS = ['.docx', '.pdf', '.txt', '.md'];
@@ -159,13 +166,14 @@ export const ImportExamModal: React.FC<ImportExamModalProps> = ({
     fileBase64?: string;
     fileMimeType?: string;
     fileName?: string;
+    globalImages: string[];
   }> => {
     if (inputMode === 'paste') {
       const cleaned = normalizeVietnameseText(pastedText).trim();
       if (!cleaned) {
         throw new Error('Vui lòng dán nội dung đề thi trước khi phân tích.');
       }
-      return { examText: cleaned, fileName: 'Đề thi dán trực tiếp' };
+      return { examText: cleaned, fileName: 'Đề thi dán trực tiếp', globalImages: [] };
     }
 
     if (!selectedFile) {
@@ -182,6 +190,7 @@ export const ImportExamModal: React.FC<ImportExamModalProps> = ({
         fileBase64: base64,
         fileMimeType: 'application/pdf',
         fileName: selectedFile.name,
+        globalImages: [],
       };
     }
 
@@ -191,19 +200,48 @@ export const ImportExamModal: React.FC<ImportExamModalProps> = ({
       if (!cleaned) {
         throw new Error('Tệp văn bản không có nội dung.');
       }
-      return { examText: cleaned, fileName: selectedFile.name };
+      return { examText: cleaned, fileName: selectedFile.name, globalImages: [] };
     }
 
-    // .docx
-    setStatusMessage('Đang trích xuất văn bản từ tệp Word (.docx)...');
+    // .docx: preserve tables (\begin{tabular}...) AND collect a global image bank with unique [img:G] indices
+    setStatusMessage('Đang trích xuất văn bản, bảng biểu và hình ảnh từ tệp Word (.docx)...');
     const parsed = await parseDocxFile(selectedFile);
-    const cleaned = normalizeVietnameseText(parsed.fullText || '').trim();
+    const globalImages: string[] = [];
+    const blockTexts: string[] = [];
+
+    for (const block of parsed.blocks || []) {
+      let bText = normalizeVietnameseText(block.text || '').trim();
+      const bImgs = Array.isArray(block.images) ? block.images : [];
+      if (bImgs.length > 0) {
+        const localToGlobal = new Map<number, number>();
+        bImgs.forEach((url, localIdx) => {
+          let gIdx = globalImages.indexOf(url);
+          if (gIdx === -1) {
+            gIdx = globalImages.length;
+            globalImages.push(url);
+          }
+          localToGlobal.set(localIdx, gIdx);
+        });
+        bText = bText.replace(/\[(?:img|image):(\d+)\]/gi, (match, numStr) => {
+          const localIdx = parseInt(numStr, 10);
+          if (localToGlobal.has(localIdx)) {
+            return `[img:${localToGlobal.get(localIdx)}]`;
+          }
+          return match;
+        });
+      }
+      if (bText) {
+        blockTexts.push(bText);
+      }
+    }
+
+    const cleaned = blockTexts.join('\n\n').trim() || normalizeVietnameseText(parsed.fullText || '').trim();
     if (!cleaned) {
       throw new Error(
         'Không thể trích xuất nội dung văn bản từ tệp Word này. Hãy thử lưu lại dạng .docx hoặc dán nội dung.'
       );
     }
-    return { examText: cleaned, fileName: selectedFile.name };
+    return { examText: cleaned, fileName: selectedFile.name, globalImages };
   };
 
   const runStage3 = async (workingCtx: PipelineContext) => {
@@ -330,15 +368,107 @@ export const ImportExamModal: React.FC<ImportExamModalProps> = ({
     setFailedStage(null);
     setErrorMsg(null);
 
-    const payload = await extractInputPayload();
+    const { globalImages, ...apiPayload } = await extractInputPayload();
+
+    let ocrFormulaCount = 0;
+    let keptIllustrationCount = 0;
+    const illustrationIndexSet = new Set<number>();
+
+    if (globalImages.length > 0 && apiPayload.examText) {
+      setStatusMessage(
+        `Đang phân loại ${globalImages.length} ảnh trong đề (công thức MathType & hình minh họa)...`
+      );
+      const classified = await classifyExamImages(globalImages);
+      classified.illustrationIndices.forEach((idx) => illustrationIndexSet.add(idx));
+
+      const formulaIndices = classified.formulaIndices;
+      if (formulaIndices.length > 0) {
+        const batchSize = 14;
+        const batches: number[][] = [];
+        for (let i = 0; i < formulaIndices.length; i += batchSize) {
+          batches.push(formulaIndices.slice(i, i + batchSize));
+        }
+
+        const latexByGlobalIdx = new Map<number, string>();
+        let processedCount = 0;
+
+        // Run up to 2 batches concurrently for speed without overloading API
+        const concurrency = 2;
+        for (let b = 0; b < batches.length; b += concurrency) {
+          const wave = batches.slice(b, b + concurrency);
+          await Promise.all(
+            wave.map(async (indicesBatch) => {
+              try {
+                const payloadImages = await Promise.all(
+                  indicesBatch.map(async (gIdx) => ({
+                    id: String(gIdx),
+                    dataUrl: await ensureRasterPngForOcr(globalImages[gIdx]),
+                  }))
+                );
+
+                const ocrRes = await fetch('/api/import-exam/ocr-formulas', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ images: payloadImages }),
+                });
+                const ocrData = await ocrRes.json().catch(() => ({}));
+                if (ocrRes.ok && ocrData.success && Array.isArray(ocrData.results)) {
+                  ocrData.results.forEach((r: any) => {
+                    const gIdx = parseInt(String(r?.id), 10);
+                    if (!Number.isFinite(gIdx)) return;
+                    if (r.isIllustration || !r.latex) {
+                      illustrationIndexSet.add(gIdx);
+                    } else {
+                      latexByGlobalIdx.set(gIdx, String(r.latex).trim());
+                    }
+                  });
+                }
+              } catch (ocrErr) {
+                console.warn('Bỏ qua 1 lô OCR công thức MathType bị lỗi:', ocrErr);
+              } finally {
+                processedCount += indicesBatch.length;
+                setStatusMessage(
+                  `Đang đọc công thức MathType sang LaTeX (${Math.min(
+                    processedCount,
+                    formulaIndices.length
+                  )}/${formulaIndices.length})...`
+                );
+              }
+            })
+          );
+        }
+
+        if (latexByGlobalIdx.size > 0) {
+          apiPayload.examText = apiPayload.examText.replace(
+            /\[(?:img|image):(\d+)\]/gi,
+            (match, numStr) => {
+              const gIdx = parseInt(numStr, 10);
+              const latex = latexByGlobalIdx.get(gIdx);
+              if (latex) {
+                return ` $${latex}$ `;
+              }
+              return match;
+            }
+          );
+          // Clean minor extra spaces around replaced inline formulas
+          apiPayload.examText = apiPayload.examText
+            .replace(/[ \t]{2,}/g, ' ')
+            .replace(/\s+([,.;:?!])/g, '$1');
+        }
+        ocrFormulaCount = latexByGlobalIdx.size;
+      }
+
+      keptIllustrationCount = illustrationIndexSet.size;
+    }
+
     setStatusMessage(
-      'Bước 1/3: AI đang nhận diện tiêu đề phần, câu hỏi chùm, số câu và dạng câu hỏi...'
+      'Bước 1/3: AI đang nhận diện tiêu đề phần, câu hỏi chùm, bảng biểu, hình ảnh, công thức, số câu và dạng câu hỏi...'
     );
 
     const res = await fetch('/api/import-exam/structure', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(apiPayload),
     });
 
     const data = await res.json().catch(() => ({}));
@@ -428,6 +558,36 @@ export const ImportExamModal: React.FC<ImportExamModalProps> = ({
         /\d+/
       )?.[0] || '10';
 
+    // Helper to remap global [img:G] tokens in text into item-local images[] and [img:0..N]
+    const attachImagesFromGlobal = (rawText: string) => {
+      if (!globalImages || globalImages.length === 0) {
+        return { text: rawText, images: undefined as string[] | undefined, imageSettings: undefined };
+      }
+      const localImages: string[] = [];
+      const globalToLocal = new Map<number, number>();
+      const remappedText = rawText.replace(/\[(?:img|image):(\d+)\]/gi, (match, numStr) => {
+        const gIdx = parseInt(numStr, 10);
+        if (gIdx >= 0 && gIdx < globalImages.length) {
+          let lIdx = globalToLocal.get(gIdx);
+          if (lIdx === undefined) {
+            lIdx = localImages.length;
+            localImages.push(globalImages[gIdx]);
+            globalToLocal.set(gIdx, lIdx);
+          }
+          return `[img:${lIdx}]`;
+        }
+        return match;
+      });
+      if (localImages.length === 0) {
+        return { text: rawText, images: undefined as string[] | undefined, imageSettings: undefined };
+      }
+      const settings: Record<number, { isIllustration: boolean; width: number; align: 'center' }> = {};
+      localImages.forEach((_, idx) => {
+        settings[idx] = { isIllustration: true, width: 280, align: 'center' };
+      });
+      return { text: remappedText, images: localImages, imageSettings: settings };
+    };
+
     // Convert to QuestionItem[] and load immediately into the matrix table
     const questionItems: QuestionItem[] = structureItems.map((item) => {
       if (item.kind === 'section') {
@@ -440,18 +600,24 @@ export const ImportExamModal: React.FC<ImportExamModalProps> = ({
         };
       }
       if (item.kind === 'cluster') {
+        const withImgs = attachImagesFromGlobal(item.text);
         return {
           id: item.id,
           number: '',
-          rawText: item.text,
+          rawText: withImgs.text,
+          images: withImgs.images,
+          imageSettings: withImgs.imageSettings,
           isQuestionCluster: true,
           status: 'completed',
         };
       }
+      const withImgs = attachImagesFromGlobal(item.text);
       return {
         id: item.id,
         number: item.number,
-        rawText: item.text,
+        rawText: withImgs.text,
+        images: withImgs.images,
+        imageSettings: withImgs.imageSettings,
         status: 'completed',
         matrix: {
           topic: 'Đang dự đoán...',
@@ -484,6 +650,9 @@ export const ImportExamModal: React.FC<ImportExamModalProps> = ({
       scoreTotal: 0,
       scoreScaleUsed: resolvedScale,
       scoreRationale: '',
+      ocrFormulaCount,
+      keptIllustrationCount,
+      usedFallback: Boolean(data.summary?.usedFallback),
     };
 
     setCtx(newCtx);
@@ -748,8 +917,27 @@ export const ImportExamModal: React.FC<ImportExamModalProps> = ({
                     )}
                   </div>
                   <p className="text-[11px] text-stone-600 mt-0.5">
-                    Xác định tiêu đề phần, câu hỏi chùm, số lượng câu hỏi, dạng câu hỏi và nạp vào bảng ma trận.
+                    Xác định tiêu đề phần, câu hỏi chùm, công thức MathType, số lượng câu hỏi, dạng câu hỏi và nạp vào bảng ma trận.
                   </p>
+                  {stage1 === 'done' && ctx && (ctx.ocrFormulaCount || ctx.keptIllustrationCount || ctx.usedFallback) ? (
+                    <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+                      {typeof ctx.ocrFormulaCount === 'number' && ctx.ocrFormulaCount > 0 && (
+                        <span className="text-[10px] font-semibold text-indigo-800 bg-indigo-100 px-2 py-0.5 rounded-full">
+                          Đã đọc {ctx.ocrFormulaCount} công thức MathType → LaTeX
+                        </span>
+                      )}
+                      {typeof ctx.keptIllustrationCount === 'number' && ctx.keptIllustrationCount > 0 && (
+                        <span className="text-[10px] font-semibold text-sky-800 bg-sky-100 px-2 py-0.5 rounded-full">
+                          Giữ {ctx.keptIllustrationCount} hình minh họa
+                        </span>
+                      )}
+                      {ctx.usedFallback && (
+                        <span className="text-[10px] font-semibold text-amber-900 bg-amber-100 px-2 py-0.5 rounded-full">
+                          Đã dùng bộ tách cấu trúc dự phòng
+                        </span>
+                      )}
+                    </div>
+                  ) : null}
                 </div>
               </div>
             </div>

@@ -907,6 +907,216 @@ function normalizeScoresToScale(
   return rounded;
 }
 
+// Rule-based fallback splitter for dense MathType/LaTeX exams if AI returns empty or times out
+function fallbackSplitExamStructure(rawText: string) {
+  const lines = normalizeVietnameseText(rawText)
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const sectionRe =
+    /^(?:PHẦN\s+[IVX\d]+[.:]?|[IVX]+[.)]\s*(?:PHẦN|PHÂN\s*MÔN|TRẮC\s*NGHIỆM|TỰ\s*LUẬN|ĐỌC\s*HIỂU|LÀM\s*VĂN)|\d+[.)]\s*(?:Phần\s+)?(?:Trắc\s*nghiệm|Tự\s*luận|Đúng\s*\/?\s*Sai|Trả\s*lời\s*ngắn))/i;
+  const questionRe = /^(?:Câu|Bài|Question)\s+(\d+)\s*([.:)\-–]?)\s*(.*)$/i;
+  const adminRe = /^(?:Họ\s+và\s+tên|Số\s+báo\s+danh|SBD|Thí\s+sinh\s+không|Giám\s+thị|-*\s*HẾT\s*-*)/i;
+  const scoreRe = /\(\s*([0-9]+(?:[.,][0-9]+)?)\s*(?:điểm|đ|pts?)\s*\)/i;
+
+  const items: any[] = [];
+  let currentItem: any = null;
+  let currentFormat: 'Trắc nghiệm' | 'Đúng/Sai' | 'Trả lời ngắn' | 'Tự luận' = 'Trắc nghiệm';
+
+  const flush = () => {
+    if (currentItem && currentItem.text.trim()) {
+      const txt = currentItem.text.trim();
+      if (currentItem.kind === 'question') {
+        const hasABCD = /(?:^|\s)A\.\s+[\s\S]*?(?:^|\s)B\.\s+/m.test(txt);
+        const hasTF = /(?:^|\s)a\)\s+[\s\S]*?(?:^|\s)b\)\s+/m.test(txt);
+        if (hasABCD) currentItem.questionFormat = 'Trắc nghiệm';
+        else if (hasTF && currentFormat === 'Đúng/Sai') currentItem.questionFormat = 'Đúng/Sai';
+        else currentItem.questionFormat = currentFormat;
+        const sm = txt.match(scoreRe);
+        if (sm) {
+          const val = parseFloat(sm[1].replace(',', '.'));
+          if (Number.isFinite(val) && val > 0) currentItem.explicitScore = val;
+        }
+      }
+      items.push(currentItem);
+    }
+    currentItem = null;
+  };
+
+  for (const line of lines) {
+    if (adminRe.test(line)) continue;
+    if (sectionRe.test(line) && line.length < 140) {
+      flush();
+      if (/tự\s*luận/i.test(line)) currentFormat = 'Tự luận';
+      else if (/đúng\s*\/?\s*sai/i.test(line)) currentFormat = 'Đúng/Sai';
+      else if (/trả\s*lời\s*ngắn/i.test(line)) currentFormat = 'Trả lời ngắn';
+      else if (/trắc\s*nghiệm/i.test(line)) currentFormat = 'Trắc nghiệm';
+      items.push({
+        kind: 'section',
+        label: '',
+        text: line,
+        questionFormat: currentFormat,
+        explicitScore: null,
+      });
+      continue;
+    }
+
+    const qMatch = line.match(questionRe);
+    if (qMatch) {
+      flush();
+      currentItem = {
+        kind: 'question',
+        label: `Câu ${qMatch[1]}`,
+        text: line,
+        questionFormat: currentFormat,
+        explicitScore: null,
+      };
+      continue;
+    }
+
+    if (currentItem) {
+      currentItem.text += '\n' + line;
+    }
+  }
+  flush();
+
+  return {
+    header: {
+      schoolName: '',
+      examTitle: '',
+      subjectAndGrade: '',
+      duration: '',
+      durationNote: '',
+      examCode: '',
+    },
+    detectedScoreScale: 10,
+    items,
+  };
+}
+
+// Batch OCR MathType / equation images into clean inline LaTeX before Stage 1 structure analysis
+app.post('/api/import-exam/ocr-formulas', async (req: Request, res: Response) => {
+  try {
+    const { images } = req.body || {};
+    if (!Array.isArray(images) || images.length === 0) {
+      return res.json({ success: true, results: [] });
+    }
+
+    const batch = images.slice(0, 18);
+    const inputParts: any[] = [
+      {
+        type: 'text',
+        text: `Bạn nhận được ${batch.length} ảnh trích từ đề thi Word/MathType Việt Nam. Hãy nhận diện từng ảnh theo đúng thứ tự ID [F0], [F1], ... và chuyển mỗi CÔNG THỨC / BIỂU THỨC / SỐ / ĐƠN VỊ thành mã LaTeX chuẩn (KHÔNG bọc dấu $ ở ngoài trường "latex"). Nếu ảnh là HÌNH VẼ MINH HỌA (bàn cờ, đồ thị, tam giác, bản đồ, hình ảnh thực tế, bảng biểu phức tạp) thì đặt isIllustration = true và latex = "".`,
+      },
+    ];
+
+    const validIds: string[] = [];
+    for (let i = 0; i < batch.length; i++) {
+      const entry = batch[i];
+      const id = String(entry?.id ?? i);
+      const dataUrl = String(entry?.dataUrl || '');
+      if (!dataUrl.startsWith('data:image/')) continue;
+
+      const mimeMatch = dataUrl.match(/^data:(image\/[a-zA-Z0-9+.\-]+);base64,(.+)$/);
+      if (!mimeMatch) continue;
+
+      const mime = mimeMatch[1].toLowerCase();
+      const base64Data = mimeMatch[2];
+      validIds.push(id);
+
+      if (mime.includes('svg')) {
+        try {
+          const svgStr = Buffer.from(base64Data, 'base64').toString('utf-8');
+          const txt = Array.from(svgStr.matchAll(/<text[^>]*>([\s\S]*?)<\/text>/gi))
+            .map((m) => m[1].replace(/<[^>]+>/g, '').trim())
+            .filter(Boolean)
+            .join(' ');
+          inputParts.push({
+            type: 'text',
+            text: `ID="${id}" (dữ liệu SVG vector${txt ? `, chữ trích: "${txt}"` : ''}): ${svgStr.slice(0, 3000)}`,
+          });
+        } catch {
+          inputParts.push({ type: 'text', text: `ID="${id}" (SVG không đọc được)` });
+        }
+      } else {
+        const supportedMime =
+          mime === 'image/jpg' ? 'image/jpeg' : mime;
+        inputParts.push({ type: 'text', text: `ID="${id}":` });
+        inputParts.push({
+          type: 'image',
+          mime_type: supportedMime,
+          data: base64Data,
+        });
+      }
+    }
+
+    if (validIds.length === 0) {
+      return res.json({ success: true, results: [] });
+    }
+
+    const systemInstruction = `Bạn là chuyên gia nhận diện công thức MathType sang LaTeX cho đề thi Toán, Vật lý, Hóa học Việt Nam.
+QUY TẮC:
+1. Trả về đúng từng phần tử với "id" khớp chính xác ID đầu vào.
+2. Nếu ảnh là công thức, số, biến, phân số, căn thức, lũy thừa, đơn vị (ví dụ: 2025, -156+x, x=-26, \\frac{1}{2025}, 12\\text{ m}, 131\\text{ m}^2, 100\\,000\\text{ đồng/m}^2, 85\\cdot(-51)+34\\cdot(-51)-19\\cdot(-51), 3x+20=5, E1):
+   - "isIllustration": false
+   - "latex": biểu thức LaTeX sạch, KHÔNG bao gồm dấu $ hoặc $$.
+3. Nếu ảnh là HÌNH MINH HỌA (bàn cờ vua, sơ đồ, biểu đồ, hình học phẳng/không gian, bản đồ, tranh vẽ, bảng số liệu lớn):
+   - "isIllustration": true
+   - "latex": ""
+4. Tuyệt đối không bịa thêm ký tự không có trong ảnh. Giữ dấu thập phân kiểu Việt Nam (dấu phẩy nếu ảnh dùng dấu phẩy).`;
+
+    const schema = {
+      type: 'object',
+      properties: {
+        results: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string' },
+              isIllustration: { type: 'boolean' },
+              latex: { type: 'string' },
+            },
+            required: ['id', 'isIllustration', 'latex'],
+          },
+        },
+      },
+      required: ['results'],
+    };
+
+    const parsed = await runGeminiStructured<any>({
+      systemInstruction,
+      input: inputParts,
+      schema,
+      thinkingLevel: 'low',
+    });
+
+    const rawList = Array.isArray(parsed?.results) ? parsed.results : [];
+    const results = rawList
+      .map((r: any) => {
+        const id = String(r?.id || '').trim();
+        const isIllustration = Boolean(r?.isIllustration);
+        const latex = String(r?.latex || '')
+          .trim()
+          .replace(/^\$+|\$+$/g, '')
+          .trim();
+        return {
+          id,
+          isIllustration: isIllustration || !latex,
+          latex: isIllustration ? '' : latex,
+        };
+      })
+      .filter((r: { id: string }) => r.id.length > 0);
+
+    res.json({ success: true, results });
+  } catch (err: any) {
+    console.error('Lỗi AI OCR công thức MathType:', err);
+    const mapped = extractHttpStatusAndMessage(err);
+    res.status(mapped.status).json({ error: mapped.message });
+  }
+});
+
 // Stage 1: Detect exam structure (header, sections, clusters, questions, question formats)
 app.post('/api/import-exam/structure', async (req: Request, res: Response) => {
   try {
@@ -940,7 +1150,11 @@ Nhiệm vụ (BƯỚC 1): Đọc toàn bộ đề thi được cung cấp và tr
      * Đối với câu Tự luận có các ý con a), b), c): giữ nguyên là MỘT phần tử question duy nhất với questionFormat = "Tự luận" (trừ khi đề đánh số "Câu 1", "Câu 2" riêng biệt).
      * Đối với câu có 4 phương án A, B, C, D: questionFormat = "Trắc nghiệm".
      * Đối với câu điền đáp số/kết quả ngắn (không có A, B, C, D và không phải tự luận trình bày): questionFormat = "Trả lời ngắn".
-     * Tóm gọn nhưng ĐỦ NỘI DUNG cốt lõi trong "text" (bao gồm ngữ liệu/biểu thức/phương án chính để bước sau có thể dự đoán chuyên đề và mức độ chính xác; không vượt quá ~1200 ký tự mỗi câu).
+     * QUY TẮC BẮT BUỘC VỀ BẢNG BIỂU, CÔNG THỨC TOÁN & HÌNH ẢNH:
+       - Nếu đề gốc có công thức LaTeX $...$ hoặc $$...$$ (đã chuyển đổi từ MathType): BẮT BUỘC GIỮ NGUYÊN CHÍNH XÁC từng ký tự công thức đó ngay trong "text" đúng vị trí (không xóa, không bỏ dấu $, không tự sửa số liệu).
+       - Nếu đề gốc có BẢNG SỐ LIỆU / BẢNG BIỂU (dạng \\begin{tabular}...\\end{tabular}, <table>...</table> hoặc bảng trong PDF): BẮT BUỘC GIỮ NGUYÊN cấu trúc bảng dạng \\begin{tabular}{|c|c|...}\\n\\hline\\nCột 1 & Cột 2 \\\\\\n\\hline\\nGiá trị 1 & Giá trị 2 \\\\\\n\\hline\\n\\end{tabular} ngay trong "text" đúng vị trí! TUYỆT ĐỐI KHÔNG được tóm tắt hay chuyển bảng thành câu văn dạng dấu ":" và ";" (ví dụ KHÔNG viết "EU: 15276; Hoa Kỳ: 20937")!
+       - Nếu đề gốc có thẻ hình ảnh [img:0], [img:1], ...: BẮT BUỘC GIỮ NGUYÊN chính xác các thẻ [img:X] đó ngay đúng vị trí trong "text" (không xóa, không đổi số X).
+     * Giữ ĐẦY ĐỦ nội dung câu hỏi trong "text" (bao gồm bảng biểu, thẻ [img:X], công thức $...$, các ý a/b/c/d và phương án A/B/C/D; tối đa ~4000 ký tự mỗi câu nếu câu có bảng dài).
      * "label": nhãn ngắn như "Câu 1", "Câu 2", "Bài 1" cho question; để "" cho section/cluster.
      * "explicitScore": nếu đề ghi rõ điểm số của riêng câu hỏi này (vd "(0,25 điểm)", "(2,0đ)", "(1,5 pts)"), trả về số thực dương (dùng dấu chấm, vd 0.25, 2.0, 1.5). Nếu không ghi rõ điểm riêng thì để null.
 QUY TẮC QUAN TRỌNG:
@@ -1014,14 +1228,31 @@ QUY TẮC QUAN TRỌNG:
       required: ['header', 'detectedScoreScale', 'items'],
     };
 
-    const parsed = await runGeminiStructured<any>({
-      systemInstruction,
-      input: inputParts,
-      schema,
-      thinkingLevel: 'medium',
-    });
+    let parsed: any = null;
+    let usedFallback = false;
+    try {
+      parsed = await runGeminiStructured<any>({
+        systemInstruction,
+        input: inputParts,
+        schema,
+        thinkingLevel: 'medium',
+      });
+    } catch (aiErr) {
+      if (!cleanText) {
+        throw aiErr;
+      }
+      console.warn('AI Bước 1 lỗi trên đề dài/nhiều công thức, chuyển sang bộ tách dự phòng:', aiErr);
+      usedFallback = true;
+      parsed = fallbackSplitExamStructure(cleanText);
+    }
 
-    const rawItems = Array.isArray(parsed?.items) ? parsed.items : [];
+    let rawItems = Array.isArray(parsed?.items) ? parsed.items : [];
+    if (rawItems.length === 0 && cleanText) {
+      usedFallback = true;
+      parsed = fallbackSplitExamStructure(cleanText);
+      rawItems = Array.isArray(parsed?.items) ? parsed.items : [];
+    }
+
     const subSectionHeaderRegex =
       /^(?:\d+(?:\.\d+)*[.)]\s*)(?:Phần\s+)?(?:Trắc\s*nghiệm|Tự\s*luận|Đúng\s*\/?\s*Sai|Trả\s*lời\s*ngắn|Đọc\s*hiểu|Làm\s*văn|Câu\s*hỏi\s*trắc\s*nghiệm|Câu\s*hỏi\s*tự\s*luận)/i;
     const mergedSectionRegex =
@@ -1113,7 +1344,7 @@ QUY TẮC QUAN TRỌNG:
       success: true,
       header,
       detectedScoreScale,
-      summary: { sectionCount, clusterCount, questionCount },
+      summary: { sectionCount, clusterCount, questionCount, usedFallback },
       items,
     });
   } catch (err: any) {
@@ -1356,7 +1587,7 @@ QUY TẮC BẮT BUỘC:
   }
 });
 
-// Auto-fill correct answers for multiple-choice / Đúng-Sai questions via Gemini Interactions API
+// Auto-fill correct answers for multiple-choice / Đúng-Sai / normalized objective questions via Gemini Interactions API
 app.post('/api/auto-answer-questions', async (req: Request, res: Response) => {
   try {
     const { subjectAndGrade, items } = req.body || {};
@@ -1371,17 +1602,19 @@ app.post('/api/auto-answer-questions', async (req: Request, res: Response) => {
 Nhiệm vụ: Giải và xác định CHÍNH XÁC đáp án đúng cho từng câu hỏi trắc nghiệm / Đúng-Sai được cung cấp.
 QUY TẮC:
 1. Giữ nguyên chính xác "id" đầu vào.
-2. Với câu trắc nghiệm một lựa chọn (A, B, C, D):
-   - "selectionMode": "single"
-   - "correctAnswers": mảng gồm đúng 1 ký tự viết hoa, ví dụ ["B"].
-3. Với câu trắc nghiệm nhiều lựa chọn (đề yêu cầu chọn nhiều đáp án đúng / các phát biểu đúng):
+2. Nếu câu hỏi có danh sách "choices" (ví dụ [{key:"A", text:"..."}, {key:"B", text:"..."}, ...] hoặc [{key:"Đ", text:"Đúng"}, {key:"S", text:"Sai"}] hoặc A..G):
+   - CHỈ ĐƯỢC chọn key nằm trong danh sách "choices" đó!
+   - Với câu chọn một đáp án đúng: "selectionMode": "single", "correctAnswers": mảng 1 phần tử.
+   - Với câu chọn nhiều đáp án đúng: "selectionMode": "multiple", "correctAnswers": mảng các key đúng.
+3. Với câu trắc nghiệm tiêu chuẩn (không có "choices" kèm theo):
+   - Một lựa chọn (A, B, C, D): "selectionMode": "single", "correctAnswers": ví dụ ["B"].
+   - Nhiều lựa chọn: "selectionMode": "multiple", "correctAnswers": ví dụ ["A", "C"].
+4. Với câu Đúng/Sai nhiều mệnh đề a), b), c), d):
    - "selectionMode": "multiple"
-   - "correctAnswers": mảng gồm tất cả các đáp án đúng viết hoa theo thứ tự, ví dụ ["A", "C"].
-4. Với câu Đúng/Sai gồm các mệnh đề a), b), c), d):
-   - "selectionMode": "multiple"
-   - "correctAnswers": mảng gồm các ký tự mệnh đề ĐÚNG viết thường (ví dụ ["a", "c"]). Nếu tất cả mệnh đề đều sai thì trả về [].
-5. Đọc kỹ ngữ liệu câu hỏi chùm ("clusterText") nếu có trước khi chọn đáp án.
-6. Trả về đúng JSON schema.`;
+   - "correctAnswers": mảng các ký tự mệnh đề ĐÚNG viết thường (ví dụ ["a", "c"]). Nếu tất cả mệnh đề đều sai thì trả về [].
+5. Đọc kỹ tiêu đề phần ("sectionTitle") và ngữ liệu câu hỏi chùm ("clusterText") nếu có trước khi chọn đáp án.
+6. Nếu là câu nghe hiểu không có audio / không đủ thông tin để xác định chắc chắn (ví dụ ghép hình chỉ có chữ "Hình A"), có thể bỏ qua hoặc trả về [] cho correctAnswers thay vì đoán bừa vô căn cứ nếu không có dữ kiện.
+7. Trả về đúng JSON schema.`;
 
     const schema = {
       type: 'object',
@@ -1420,8 +1653,17 @@ QUY TẮC:
         id: String(q.id || ''),
         number: String(q.number || ''),
         questionFormat: String(q.questionFormat || 'Trắc nghiệm'),
-        clusterText: q.clusterText ? String(q.clusterText).slice(0, 500) : '',
+        sectionTitle: q.sectionTitle ? String(q.sectionTitle).slice(0, 200) : '',
+        clusterText: q.clusterText ? String(q.clusterText).slice(0, 700) : '',
         text: String(q.text || '').slice(0, 1200),
+        choices: Array.isArray(q.choices)
+          ? q.choices
+              .map((c: any) => ({
+                key: String(c?.key || '').trim(),
+                text: String(c?.text || '').trim().slice(0, 200),
+              }))
+              .filter((c: { key: string; text: string }) => c.key.length > 0)
+          : [],
       }));
 
       const prompt = [
@@ -1443,7 +1685,25 @@ QUY TẮC:
         const id = String(a?.id || '');
         if (!id) continue;
         const srcItem = chunk.find((c) => c.id === id);
-        const isTrueFalse = srcItem?.questionFormat === 'Đúng/Sai';
+        const isTrueFalse =
+          srcItem?.questionFormat === 'Đúng/Sai' &&
+          (!srcItem.choices ||
+            srcItem.choices.length === 0 ||
+            srcItem.choices.every((c: { key: string }) => ['a', 'b', 'c', 'd'].includes(c.key)));
+        const customKeys =
+          srcItem && Array.isArray(srcItem.choices) && srcItem.choices.length >= 2
+            ? srcItem.choices.map((c: { key: string }) => c.key)
+            : [];
+        const allowedKeys =
+          customKeys.length > 0
+            ? customKeys
+            : isTrueFalse
+            ? ['a', 'b', 'c', 'd']
+            : ['A', 'B', 'C', 'D'];
+        const allowedLowerMap = new Map<string, string>(
+          allowedKeys.map((k: string) => [k.toLowerCase(), k])
+        );
+
         const mode: 'single' | 'multiple' =
           isTrueFalse || a?.selectionMode === 'multiple' ? 'multiple' : 'single';
         const cleaned: string[] = Array.isArray(a?.correctAnswers)
@@ -1453,14 +1713,12 @@ QUY TẮC:
                   .map((x: unknown): string => {
                     const s = String(x || '').trim();
                     if (!s) return '';
-                    const first = s[0];
-                    return isTrueFalse ? first.toLowerCase() : first.toUpperCase();
+                    const exact = allowedLowerMap.get(s.toLowerCase());
+                    if (exact) return exact;
+                    const first = allowedLowerMap.get(s[0].toLowerCase());
+                    return first || '';
                   })
-                  .filter((k: string) =>
-                    isTrueFalse
-                      ? ['a', 'b', 'c', 'd'].includes(k)
-                      : ['A', 'B', 'C', 'D'].includes(k)
-                  )
+                  .filter((k: string) => k.length > 0)
               )
             ).sort()
           : [];
@@ -1479,6 +1737,170 @@ QUY TẮC:
     });
   } catch (err: any) {
     console.error('Lỗi AI tự động điền đáp án trắc nghiệm:', err);
+    const mapped = extractHttpStatusAndMessage(err);
+    res.status(mapped.status).json({ error: mapped.message });
+  }
+});
+
+// AI normalize non-standard multiple-choice / objective question formatting into clickable choices
+app.post('/api/normalize-question-structure', async (req: Request, res: Response) => {
+  try {
+    const { subjectAndGrade, items } = req.body || {};
+
+    if (!Array.isArray(items) || items.length === 0) {
+      return res.status(400).json({
+        error: 'Không có câu hỏi nào để AI chuẩn hóa cấu trúc.',
+      });
+    }
+
+    const systemInstruction = `Bạn là chuyên gia số hóa đề kiểm tra Việt Nam và ngoại ngữ (Tiếng Anh, Tiếng Trung, Toán, KHTN, Xã hội...).
+Nhiệm vụ: Nhận diện các câu hỏi có TÍNH CHẤT TRẮC NGHIỆM / LỰA CHỌN ĐÁP ÁN dù giáo viên trình bày KHÔNG theo chuẩn "A. ... B. ... C. ... D. ...", rồi tách chuẩn thành phần dẫn câu hỏi ("stem") và mảng phương án lựa chọn ("choices") để người dùng có thể CLICK chọn đáp án đúng ngay trên giao diện.
+
+CÁC DẠNG KHÔNG CHUẨN BẮT BUỘC NHẬN DIỆN TỐT:
+1. Trắc nghiệm thiếu dấu chấm hoặc chỉ có 2/3/4+ phương án:
+   Ví dụ: "11. A 买两个   B 买三个   C 少买一点儿"
+   -> isObjective: true, questionFormat: "Trắc nghiệm", selectionMode: "single", stem: "", choices: [{key:"A", text:"买两个"}, {key:"B", text:"买三个"}, {key:"C", text:"少买一点儿"}]
+   Ví dụ: "28. 学汉语时要多听... ★学汉语时不能： A 说错 B 说不好 C 怕说错"
+   -> stem giữ nguyên toàn bộ đoạn văn + câu hỏi "★学汉语时不能：" (bỏ phần A/B/C ở cuối), choices: A, B, C.
+   Hoặc dạng "A) ...", "A: ...", "(A) ...", các phương án tách bằng khoảng trắng/xuống dòng.
+2. Câu hỏi Đúng/Sai ĐƠN LẺ (phán đoán đúng/sai một mệnh đề):
+   Ví dụ tiêu đề phần/chùm ghi "phán đoán đúng (v) sai (x)" hoặc cuối câu có "( )" / "[ ]" / "Đúng/Sai":
+   "6. ★ 周经理换办公室了。（ ）"
+   -> isObjective: true, questionFormat: "Trắc nghiệm", selectionMode: "single", stem: "★ 周经理换办公室了。", choices: [{key:"Đ", text:"Đúng (v)"}, {key:"S", text:"Sai (x)"}]
+   (Nếu đề không ghi (v)/(x) thì text chỉ cần "Đúng" / "Sai").
+3. Câu hỏi Đúng/Sai NHIỀU mệnh đề a), b), c), d):
+   -> isObjective: true, questionFormat: "Đúng/Sai", selectionMode: "multiple", stem: phần dẫn, choices: [{key:"a", text:"..."}, {key:"b", text:"..."}, {key:"c", text:"..."}, {key:"d", text:"..."}].
+4. Câu hỏi ghép hình / chọn đáp án từ danh sách chung (matching A-E, A-F, ...):
+   Ví dụ phần/chùm ghi "Nghe đoạn hội thoại và chọn hình ảnh tương ứng" với các hình A, B, C, D, E và câu 1..5 chỉ có số câu hoặc ô vuông □:
+   -> isObjective: true, questionFormat: "Trắc nghiệm", selectionMode: "single", stem: giữ nguyên (ví dụ "Chọn hình ảnh tương ứng với nội dung nghe" nếu trống hoàn toàn), choices: [{key:"A", text:"Hình A"}, {key:"B", text:"Hình B"}, {key:"C", text:"Hình C"}, {key:"D", text:"Hình D"}, {key:"E", text:"Hình E"}].
+5. Câu hỏi điền từ vào chỗ trống từ NGÂN HÀNG TỪ chung trong ngữ liệu chùm (word bank / cloze):
+   Ví dụ ngữ liệu chùm có: "A.重要 B.电梯 C.班 D.离开 E.以前 F同事 G.刚才" (dù thiếu dấu chấm như "F同事"), và câu 21..27 có chỗ trống "( )":
+   -> isObjective: true, questionFormat: "Trắc nghiệm", selectionMode: "single", stem: giữ nguyên câu có chỗ trống (lưu ý KHÔNG nhầm tên nhân vật hội thoại "A:" / "B:" thành phương án trắc nghiệm!), choices: [{key:"A", text:"重要"}, {key:"B", text:"电梯"}, ..., {key:"G", text:"刚才"}].
+6. Câu hỏi TỰ LUẬN THỰC SỰ (sắp xếp từ thành câu, dịch Việt-Trung, viết đoạn văn, giải toán tự luận, trả lời ngắn không có danh sách lựa chọn):
+   -> isObjective: false, giữ nguyên questionFormat ("Tự luận" hoặc "Trả lời ngắn"), stem: "", choices: [].
+
+QUY TẮC BẢO TOÀN BẮT BUỘC:
+- Giữ nguyên chính xác "id" đầu vào.
+- BẢO TOÀN TUYỆT ĐỐI mọi bảng \\begin{tabular}...\\end{tabular} và placeholder hình ảnh [img:X] trong "stem" (không được xóa hoặc tóm tắt bảng/ảnh).
+- KHÔNG nhầm nhãn người nói trong hội thoại (ví dụ "A: ...", "B: ...") thành lựa chọn trắc nghiệm!
+- KHÔNG tự dịch hoặc thay đổi nội dung ngôn ngữ gốc (tiếng Trung, tiếng Anh, tiếng Việt...) trong stem và choices.
+- Xóa phần số câu lặp ở đầu stem (ví dụ "Câu 11.", "11.") nếu có.
+- Với choices: key ngắn gọn (A, B, C, D, E, F, G, H hoặc Đ, S hoặc a, b, c, d), KHÔNG kèm dấu chấm/ngoặc trong trường "key".
+- Trả về đúng JSON schema.`;
+
+    const schema = {
+      type: 'object',
+      properties: {
+        results: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string' },
+              isObjective: { type: 'boolean' },
+              questionFormat: {
+                type: 'string',
+                enum: ['Trắc nghiệm', 'Đúng/Sai', 'Trả lời ngắn', 'Tự luận'],
+              },
+              selectionMode: {
+                type: 'string',
+                enum: ['single', 'multiple'],
+              },
+              stem: { type: 'string' },
+              choices: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    key: { type: 'string' },
+                    text: { type: 'string' },
+                  },
+                  required: ['key', 'text'],
+                },
+              },
+            },
+            required: ['id', 'isObjective', 'questionFormat', 'selectionMode', 'stem', 'choices'],
+          },
+        },
+      },
+      required: ['results'],
+    };
+
+    const chunkSize = 18;
+    const normalizedResults: Array<{
+      id: string;
+      isObjective: boolean;
+      questionFormat: 'Trắc nghiệm' | 'Đúng/Sai' | 'Trả lời ngắn' | 'Tự luận';
+      selectionMode: 'single' | 'multiple';
+      stem: string;
+      choices: Array<{ key: string; text: string }>;
+    }> = [];
+
+    for (let i = 0; i < items.length; i += chunkSize) {
+      const chunk = items.slice(i, i + chunkSize).map((q: any) => ({
+        id: String(q.id || ''),
+        number: String(q.number || ''),
+        currentFormat: String(q.questionFormat || ''),
+        sectionTitle: q.sectionTitle ? String(q.sectionTitle).slice(0, 300) : '',
+        clusterText: q.clusterText ? String(q.clusterText).slice(0, 1200) : '',
+        text: String(q.text || '').slice(0, 2500),
+      }));
+
+      const prompt = [
+        subjectAndGrade ? `Môn/Lớp: ${subjectAndGrade}` : '',
+        `Hãy phân tích và chuẩn hóa cấu trúc trắc nghiệm cho ${chunk.length} câu hỏi sau:\n${JSON.stringify(chunk)}`,
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      const parsed = await runGeminiStructured<any>({
+        systemInstruction,
+        input: prompt,
+        schema,
+        thinkingLevel: 'medium',
+      });
+
+      const list = Array.isArray(parsed?.results) ? parsed.results : [];
+      for (const r of list) {
+        const id = String(r?.id || '');
+        if (!id) continue;
+        const cleanedChoices = Array.isArray(r?.choices)
+          ? r.choices
+              .map((c: any) => ({
+                key: String(c?.key || '').trim().replace(/[.:)\]]+$/, ''),
+                text: String(c?.text || '').trim(),
+              }))
+              .filter((c: { key: string; text: string }) => c.key.length > 0 && c.text.length > 0)
+          : [];
+
+        const isObjective = Boolean(r?.isObjective) && cleanedChoices.length >= 2;
+        const format: 'Trắc nghiệm' | 'Đúng/Sai' | 'Trả lời ngắn' | 'Tự luận' =
+          r?.questionFormat === 'Đúng/Sai' ||
+          r?.questionFormat === 'Trả lời ngắn' ||
+          r?.questionFormat === 'Tự luận'
+            ? r.questionFormat
+            : 'Trắc nghiệm';
+
+        const mode: 'single' | 'multiple' =
+          format === 'Đúng/Sai' || r?.selectionMode === 'multiple' ? 'multiple' : 'single';
+
+        normalizedResults.push({
+          id,
+          isObjective,
+          questionFormat: isObjective ? format : format,
+          selectionMode: mode,
+          stem: String(r?.stem || '').trim(),
+          choices: isObjective ? cleanedChoices : [],
+        });
+      }
+    }
+
+    res.json({
+      success: true,
+      results: normalizedResults,
+    });
+  } catch (err: any) {
+    console.error('Lỗi AI chuẩn hóa cấu trúc trắc nghiệm:', err);
     const mapped = extractHttpStatusAndMessage(err);
     res.status(mapped.status).json({ error: mapped.message });
   }

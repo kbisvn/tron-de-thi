@@ -73,6 +73,8 @@ export interface QuestionItem {
   choices?: QuestionChoice[];
   choiceLayout?: 'auto' | '1_row' | '2_rows' | '4_rows'; // 1 hàng (ngắn), 2 hàng (dài vừa), 4 hàng (dài nhiều)
   tableColumnWidths?: Record<number, number[]>; // Tùy chỉnh độ rộng các cột trong bảng table (tỷ lệ %)
+  tableRowHeights?: Record<number, number[]>; // Tùy chỉnh chiều cao từng hàng trong bảng table (px)
+  isShuffleLocked?: boolean; // Khóa tiêu đề phần / câu hỏi chùm không cho trộn trắc nghiệm
   fullLatex?: string;
   corrections?: CorrectionDetail[];
   errorMessage?: string;

@@ -176,8 +176,13 @@ export async function convertSvgToPngDataUrl(svgString: string): Promise<string>
         }
       }
 
-      // 2x scale for crisp high-resolution MathType formula rendering
-      const scale = 2;
+      // Scale up small MathType formulas (2x) for crisp OCR, while capping giant WMF headers
+      // so dozens/hundreds of formulas never exhaust browser canvas memory.
+      const maxSide = 840;
+      const desiredScale = 2;
+      const rawMax = Math.max(w, h);
+      const scale =
+        rawMax * desiredScale > maxSide ? maxSide / Math.max(1, rawMax) : desiredScale;
       const canvas = document.createElement('canvas');
       canvas.width = Math.max(20, Math.round(w * scale));
       canvas.height = Math.max(14, Math.round(h * scale));
@@ -190,18 +195,29 @@ export async function convertSvgToPngDataUrl(svgString: string): Promise<string>
       const blob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' });
       const url = URL.createObjectURL(blob);
       const img = new Image();
+      let settled = false;
+      const finalize = (result: string) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        URL.revokeObjectURL(url);
+        resolve(result);
+      };
+      const timer = window.setTimeout(() => finalize(fallbackSvgUrl), 3000);
 
       img.onload = () => {
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        URL.revokeObjectURL(url);
-        resolve(canvas.toDataURL('image/png'));
+        try {
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          finalize(canvas.toDataURL('image/png'));
+        } catch {
+          finalize(fallbackSvgUrl);
+        }
       };
 
       img.onerror = () => {
-        URL.revokeObjectURL(url);
-        resolve(fallbackSvgUrl);
+        finalize(fallbackSvgUrl);
       };
 
       img.src = url;
