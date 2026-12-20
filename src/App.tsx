@@ -9,6 +9,7 @@ import ImportExamModal, {
   ScorePredictionResult,
 } from './components/ImportExamModal';
 import ShuffleExamModal from './components/ShuffleExamModal';
+import { ImageTarget, moveImage } from './utils/imagePlacement';
 import UserMenu from './components/UserMenu';
 import { exportMatrixToDocx } from './utils/docxExporter';
 import {
@@ -173,14 +174,6 @@ export default function App() {
         };
       })
     );
-  };
-
-  // Load a sample preset
-  const handleLoadSample = (sampleId: string) => {
-    const found = SAMPLE_EXAMS.find((s) => s.id === sampleId) || SAMPLE_EXAMS[0];
-    setHeaderConfig(found.header);
-    const initialQuestions = buildQuestionsFromRawTexts(found.rawQuestions);
-    setQuestions(renumberQuestionList(initialQuestions));
   };
 
   // Reset to an empty starting template
@@ -373,6 +366,11 @@ export default function App() {
     setQuestions((prev) =>
       prev.map((q) => (q.id === id ? { ...q, ...partial } : q))
     );
+  };
+
+  // Move an image within a question, into an answer choice, or to another question
+  const handleMoveImage = (sourceId: string, imageIndex: number, target: ImageTarget) => {
+    setQuestions((prev) => moveImage(prev, sourceId, imageIndex, target));
   };
 
   // Reclassify any block directly from the annotated exam paper (Phần <-> Chùm <-> Câu)
@@ -703,6 +701,7 @@ export default function App() {
                 selectedQuestionId={selectedQuestionId}
                 onSelectQuestion={setSelectedQuestionId}
                 onUpdateQuestion={handleUpdateQuestion}
+                onMoveImage={handleMoveImage}
                 onChangeBlockKind={handleChangeBlockKind}
                 onMergeWithPrevious={handleMergeWithPrevious}
                 onAddRow={handleAddRow}
@@ -739,7 +738,6 @@ export default function App() {
                 onMoveRow={handleMoveRow}
                 onReorderRows={handleReorderRows}
                 onDuplicateRow={handleDuplicateRow}
-                onLoadSample={handleLoadSample}
                 onResetEmptyMatrix={handleResetEmptyMatrix}
                 onPrint={() => window.print()}
                 onEditHeader={() => setIsHeaderModalOpen(true)}

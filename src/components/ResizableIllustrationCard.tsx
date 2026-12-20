@@ -25,6 +25,12 @@ interface ResizableIllustrationCardProps {
   onUpdateQuestion?: (id: string, partial: Partial<QuestionItem>) => void;
   isConverted?: boolean;
   images?: string[];
+  /** Di chuyển ảnh trong đề; null = đã ở đầu/cuối đề */
+  onMoveUp?: (() => void) | null;
+  onMoveDown?: (() => void) | null;
+  destinations?: Array<{ label: string; onSelect: () => void }>;
+  onMoveDragStart?: () => void;
+  onMoveDragEnd?: () => void;
 }
 
 export const ResizableIllustrationCard: React.FC<ResizableIllustrationCardProps> = ({
@@ -37,7 +43,13 @@ export const ResizableIllustrationCard: React.FC<ResizableIllustrationCardProps>
   onUpdateQuestion,
   isConverted: _isConverted = false,
   images,
+  onMoveUp,
+  onMoveDown,
+  destinations,
+  onMoveDragStart,
+  onMoveDragEnd,
 }) => {
+  const canMove = Boolean(onMoveDragStart);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const popupRef = useRef<HTMLDivElement>(null);
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -227,10 +239,49 @@ export const ResizableIllustrationCard: React.FC<ResizableIllustrationCardProps>
         <img
           src={src}
           alt={caption || `Hình minh họa câu ${questionIndex + 1}`}
-          className="w-full h-auto object-contain block mx-auto rounded-sm"
+          className={`w-full h-auto object-contain block mx-auto rounded-sm ${canMove ? 'cursor-grab active:cursor-grabbing' : ''}`}
           referrerPolicy="no-referrer"
-          draggable={false}
+          draggable={canMove}
+          title={canMove ? 'Kéo ảnh tới vị trí mới trong đề' : undefined}
+          onDragStart={(e) => {
+            e.stopPropagation();
+            e.dataTransfer.effectAllowed = 'move';
+            e.dataTransfer.setData('text/plain', '');
+            onMoveDragStart?.();
+          }}
+          onDragEnd={() => onMoveDragEnd?.()}
         />
+
+        {canMove && (
+          <div className="no-print print:hidden absolute top-1.5 left-1.5 z-20 flex items-center bg-white/95 border border-stone-300 rounded-md shadow-xs font-sans opacity-0 group-hover/illus:opacity-100 focus-within:opacity-100 transition-opacity">
+            <button
+              type="button"
+              disabled={!onMoveUp}
+              onClick={(e) => {
+                e.stopPropagation();
+                onMoveUp?.();
+              }}
+              className="p-1 text-stone-700 hover:text-amber-800 hover:bg-amber-50 rounded-l-md disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
+              title="Đưa ảnh lên một dòng (hết câu thì sang câu trên)"
+              aria-label="Đưa ảnh lên"
+            >
+              <MoveUp className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              disabled={!onMoveDown}
+              onClick={(e) => {
+                e.stopPropagation();
+                onMoveDown?.();
+              }}
+              className="p-1 text-stone-700 hover:text-amber-800 hover:bg-amber-50 rounded-r-md border-l border-stone-200 disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
+              title="Đưa ảnh xuống một dòng (hết câu thì sang câu dưới)"
+              aria-label="Đưa ảnh xuống"
+            >
+              <MoveDown className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
 
         {/* Caption Display */}
         {caption && (
@@ -282,7 +333,7 @@ export const ResizableIllustrationCard: React.FC<ResizableIllustrationCardProps>
               onClick={(e) => {
                 e.preventDefault();
                 e.stopPropagation();
-                setIsSettingsOpen((prev) => !prev);
+                setIsSettingsOpen(true); // rê chuột đã mở sẵn, bấm không được đóng lại
               }}
               className={`px-2 py-1 rounded-md shadow-xs flex items-center gap-1 text-[11px] font-medium font-sans transition-all cursor-pointer ${
                 isSettingsOpen
@@ -470,9 +521,35 @@ export const ResizableIllustrationCard: React.FC<ResizableIllustrationCardProps>
                     />
                   </div>
 
+                  {destinations && destinations.length > 0 && (
+                    <label className="block">
+                      <span className="text-[11px] font-semibold text-stone-600 block mb-1">
+                        Chuyển ảnh tới:
+                      </span>
+                      <select
+                        value=""
+                        onChange={(e) => {
+                          const d = destinations[Number(e.target.value)];
+                          setIsSettingsOpen(false);
+                          d?.onSelect();
+                        }}
+                        className="w-full px-2 py-1.5 text-xs border border-stone-300 rounded-md bg-white focus:outline-none focus:ring-1 focus:ring-amber-500"
+                      >
+                        <option value="" disabled>
+                          Chọn câu hoặc phương án...
+                        </option>
+                        {destinations.map((d, i) => (
+                          <option key={d.label} value={i}>
+                            {d.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+
                   {/* Footer Actions: Di chuyển & Thay ảnh */}
                   <div className="pt-2 border-t border-stone-100 flex items-center justify-between gap-2">
-                    {images && images.length > 1 && (
+                    {!canMove && images && images.length > 1 && (
                       <div className="flex items-center gap-1">
                         <span className="text-[10px] text-stone-500">Thứ tự:</span>
                         <button

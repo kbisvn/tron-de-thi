@@ -1,6 +1,24 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { ExamHeaderConfig, QuestionItem, QuestionMatrixData } from '../types';
 import { deriveQuestionMatrix } from '../utils/matrixHelper';
+import {
+  canChooseRows,
+  ChoiceDisplayStyle,
+  columnCount,
+  currentRows,
+  getChoiceKeySeparator,
+  imageIndicesIn,
+  resolveChoicesForDisplay,
+  RowLayout,
+  splitBlockRichSegments,
+  stripLeadingLabelAndScore,
+} from '../utils/questionView';
+import {
+  adjacentTarget,
+  contentUnits,
+  imageDestinations,
+  ImageTarget,
+} from '../utils/imagePlacement';
 import { normalizeVietnameseText } from '../utils/vietnameseNormalizer';
 import {
   FileText,
@@ -41,6 +59,7 @@ interface AnnotatedExamPaperViewProps {
   selectedQuestionId?: string | null;
   onSelectQuestion?: (id: string | null) => void;
   onUpdateQuestion: (id: string, partial: Partial<QuestionItem>) => void;
+  onMoveImage: (sourceId: string, imageIndex: number, target: ImageTarget) => void;
   onChangeBlockKind: (id: string, nextKind: BlockKind) => void;
   onMergeWithPrevious: (id: string) => void;
   onAddRow: (
@@ -111,310 +130,6 @@ const FORMAT_OPTIONS: Array<{
   { value: 'Trả lời ngắn', short: 'TLN' },
   { value: 'Tự luận', short: 'TL' },
 ];
-
-/**
- * Strip leading "Câu 1.", "Bài 2:", and inline "(2,0 điểm)" prefixes for clean display
- * because we render canonical Câu X. [Level] (score) explicitly.
- */
-function stripLeadingLabelAndScore(raw: string): string {
-  let text = normalizeVietnameseText(raw || '').trim();
-  // Remove leading Câu/Bài/Question number prefix
-  text = text.replace(
-    /^(?:Câu|Bài|Question|Câu\s+hỏi)\s*\d+\s*[:.)\-–]?\s*/i,
-    ''
-  );
-  // Remove leading score tag if right at start, e.g. "(2,0 điểm)" or "(0.25đ)"
-  text = text.replace(
-    /^\(\s*[0-9]+(?:[.,][0-9]+)?\s*(?:điểm|đ|pt|pts|marks?)\s*\)\s*[:.\-]?\s*/i,
-    ''
-  );
-  return text.trim();
-}
-
-type ChoiceDisplayStyle = 'buttons' | 'dropdown_prefix' | 'dropdown_statements';
-
-interface ParsedMcQuestion {
-  stem: string;
-  choices: Array<{ key: string; text: string }>;
-  layout: '4col' | '3col' | '2col' | '1col';
-  source?: 'normalized' | 'parsed';
-  displayStyle: ChoiceDisplayStyle;
-}
-
-function resolveChoiceDisplayStyle(
-  item: QuestionItem,
-  choices: Array<{ key: string; text: string }>,
-  format: QuestionMatrixData['questionFormat']
-): ChoiceDisplayStyle {
-  if (
-    item.choiceDisplay === 'buttons' ||
-    item.choiceDisplay === 'dropdown_prefix' ||
-    item.choiceDisplay === 'dropdown_statements'
-  ) {
-    return item.choiceDisplay;
-  }
-  const isBoolDS =
-    choices.length === 2 &&
-    choices.every((c) => {
-      const k = String(c.key || '').trim();
-      return k === 'Đ' || k === 'S';
-    });
-  if (isBoolDS) return 'dropdown_prefix';
-
-  const isTfStatements =
-    format === 'Đúng/Sai' &&
-    choices.length >= 2 &&
-    choices.every((c) => /^[a-h]$/i.test(String(c.key || '').trim()));
-  if (isTfStatements) return 'dropdown_statements';
-
-  const isImageMatching =
-    choices.length >= 2 &&
-    choices.every((c) => /^Hình\s+[A-Z0-9]+$/i.test(String(c.text || '').trim()));
-  if (isImageMatching || choices.length >= 5) return 'dropdown_prefix';
-
-  return 'buttons';
-}
-
-function maskTablesForChoiceScan(text: string): string {
-  return text
-    .replace(/\\begin\{tabular\}[\s\S]*?\\end\{tabular\}/gi, (m) => ' '.repeat(m.length))
-    .replace(/<table[\s\S]*?<\/table>/gi, (m) => ' '.repeat(m.length));
-}
-
-interface RichSegment {
-  type: 'text' | 'table' | 'image';
-  content: string;
-  tableIndex?: number;
-  imageIndex?: number;
-}
-
-function splitBlockRichSegments(raw: string): RichSegment[] {
-  if (!raw) return [];
-  const pattern =
-    /(\\begin\{tabular\}[\s\S]*?\\end\{tabular\}|<table[\s\S]*?<\/table>|\[(?:img|image):(\d+)\])/gi;
-  const segments: RichSegment[] = [];
-  let lastIdx = 0;
-  let tableIdx = 0;
-  let m: RegExpExecArray | null;
-
-  while ((m = pattern.exec(raw)) !== null) {
-    if (m.index > lastIdx) {
-      const chunk = raw.slice(lastIdx, m.index);
-      if (chunk.trim()) {
-        segments.push({ type: 'text', content: chunk });
-      }
-    }
-    const token = m[0];
-    if (m[2] !== undefined) {
-      segments.push({
-        type: 'image',
-        content: token,
-        imageIndex: parseInt(m[2], 10),
-      });
-    } else {
-      segments.push({
-        type: 'table',
-        content: token,
-        tableIndex: tableIdx++,
-      });
-    }
-    lastIdx = m.index + token.length;
-  }
-
-  if (lastIdx < raw.length) {
-    const rest = raw.slice(lastIdx);
-    if (rest.trim()) {
-      segments.push({ type: 'text', content: rest });
-    }
-  }
-  return segments;
-}
-
-function computeChoiceLayout(
-  choices: Array<{ key: string; text: string }>,
-  isTrueFalseStatements: boolean
-): '4col' | '3col' | '2col' | '1col' {
-  if (isTrueFalseStatements) return '1col';
-  const count = choices.length;
-  const maxLen = Math.max(...choices.map((c) => c.text.length));
-  if (count === 2) return maxLen <= 40 ? '2col' : '1col';
-  if (count === 3) return maxLen <= 24 ? '3col' : '1col';
-  if (count === 4) return maxLen <= 18 ? '4col' : maxLen <= 42 ? '2col' : '1col';
-  if (count >= 5) return maxLen <= 16 ? '4col' : maxLen <= 28 ? '3col' : '2col';
-  return '1col';
-}
-
-function getChoiceKeySeparator(key: string, format: QuestionMatrixData['questionFormat']): string {
-  if (format === 'Đúng/Sai' && /^[a-d]$/.test(key)) return ')';
-  if (key === 'Đ' || key === 'S') return '';
-  return '.';
-}
-
-function parseMultipleChoiceDisplay(text: string): ParsedMcQuestion | null {
-  if (!text) return null;
-
-  const masked = maskTablesForChoiceScan(text);
-
-  // Try strict punctuation first (A., A), A:) for 4-choice then 3-choice,
-  // then space-separated letters without punctuation (e.g. "A 买两个   B 买三个   C 少买一点儿").
-  const patterns: Array<{ regex: RegExp; expectedSets: string[][] }> = [
-    {
-      regex: /(?:^|\s|\n)([ABCD])[.):]\s+/g,
-      expectedSets: [
-        ['A', 'B', 'C', 'D'],
-        ['A', 'B', 'C'],
-      ],
-    },
-    {
-      regex: /(?:^|\s{2,}|\t|\n)([ABC])\s+(?=[^\s:])/g,
-      expectedSets: [['A', 'B', 'C']],
-    },
-  ];
-
-  for (const { regex, expectedSets } of patterns) {
-    regex.lastIndex = 0;
-    const matches: Array<{ key: string; start: number; contentStart: number }> = [];
-    let m: RegExpExecArray | null;
-    while ((m = regex.exec(masked)) !== null) {
-      matches.push({
-        key: m[1],
-        start: m.index,
-        contentStart: m.index + m[0].length,
-      });
-    }
-    const firstAIdx = matches.findIndex((x) => x.key === 'A');
-    if (firstAIdx < 0) continue;
-    const candidate = matches.slice(firstAIdx);
-
-    for (const expected of expectedSets) {
-      const picked: Array<{ key: string; start: number; contentStart: number }> = [];
-      let ok = true;
-      for (const key of expected) {
-        const found = candidate.find(
-          (c) =>
-            c.key === key &&
-            (picked.length === 0 || c.start > picked[picked.length - 1].start)
-        );
-        if (!found) {
-          ok = false;
-          break;
-        }
-        picked.push(found);
-      }
-      if (!ok) continue;
-
-      const stem = text.slice(0, picked[0].start).trim();
-      const choices = picked.map((p, idx) => {
-        const end = idx < picked.length - 1 ? picked[idx + 1].start : text.length;
-        return {
-          key: p.key,
-          text: text.slice(p.contentStart, end).replace(/\s+/g, ' ').trim(),
-        };
-      });
-      if (choices.some((c) => c.text.length === 0)) continue;
-
-      return {
-        stem,
-        choices,
-        layout: computeChoiceLayout(choices, false),
-        source: 'parsed',
-        displayStyle: 'buttons',
-      };
-    }
-  }
-
-  return null;
-}
-
-function resolveChoicesForDisplay(
-  item: QuestionItem,
-  cleanBody: string,
-  format: QuestionMatrixData['questionFormat']
-): ParsedMcQuestion | null {
-  if (Array.isArray(item.choices) && item.choices.length >= 2) {
-    const validChoices = item.choices.filter(
-      (c) => c && String(c.key || '').trim() && String(c.text || '').trim()
-    );
-    if (validChoices.length >= 2) {
-      const normalizedChoices = validChoices.map((c) => ({
-        key: String(c.key).trim(),
-        text: String(c.text).trim(),
-      }));
-      const isTfStatements =
-        format === 'Đúng/Sai' && normalizedChoices.every((c) => /^[a-h]$/i.test(c.key));
-      const stem =
-        item.cleanedQuestionText !== undefined
-          ? stripLeadingLabelAndScore(item.cleanedQuestionText)
-          : cleanBody;
-      return {
-        stem,
-        choices: normalizedChoices,
-        layout: computeChoiceLayout(normalizedChoices, isTfStatements),
-        source: 'normalized',
-        displayStyle: resolveChoiceDisplayStyle(item, normalizedChoices, format),
-      };
-    }
-  }
-
-  if (format === 'Trắc nghiệm') {
-    const parsed = parseMultipleChoiceDisplay(cleanBody);
-    if (parsed) {
-      return {
-        ...parsed,
-        displayStyle: resolveChoiceDisplayStyle(item, parsed.choices, format),
-      };
-    }
-    return null;
-  }
-  if (format === 'Đúng/Sai') {
-    const parsed = parseTrueFalseDisplay(cleanBody);
-    if (parsed) {
-      return {
-        ...parsed,
-        displayStyle: resolveChoiceDisplayStyle(item, parsed.choices, format),
-      };
-    }
-    return null;
-  }
-  return null;
-}
-
-function parseTrueFalseDisplay(text: string): ParsedMcQuestion | null {
-  if (!text) return null;
-  const masked = maskTablesForChoiceScan(text);
-  const pattern = /(?:^|\s|\n)([abcd])\)\s+/g;
-  const matches: Array<{ key: string; start: number; contentStart: number }> = [];
-  let m: RegExpExecArray | null;
-  while ((m = pattern.exec(masked)) !== null) {
-    matches.push({
-      key: m[1],
-      start: m.index,
-      contentStart: m.index + m[0].length,
-    });
-  }
-  const firstAIdx = matches.findIndex((x) => x.key === 'a');
-  if (firstAIdx < 0) return null;
-  const candidate = matches.slice(firstAIdx);
-  const expected = ['a', 'b', 'c', 'd'];
-  const picked: Array<{ key: string; start: number; contentStart: number }> = [];
-  for (const key of expected) {
-    const found = candidate.find(
-      (c) => c.key === key && (picked.length === 0 || c.start > picked[picked.length - 1].start)
-    );
-    if (!found) return null;
-    picked.push(found);
-  }
-  const stem = text.slice(0, picked[0].start).trim();
-  const choices = picked.map((p, idx) => {
-    const end = idx < picked.length - 1 ? picked[idx + 1].start : text.length;
-    return {
-      key: p.key,
-      text: text.slice(p.contentStart, end).replace(/\s+/g, ' ').trim(),
-    };
-  });
-  if (choices.some((c) => c.text.length === 0)) return null;
-  return { stem, choices, layout: '1col', displayStyle: 'dropdown_statements' };
-}
 
 interface InlineBlankDropdownProps {
   value: string;
@@ -507,6 +222,7 @@ export const AnnotatedExamPaperView: React.FC<AnnotatedExamPaperViewProps> = ({
   selectedQuestionId,
   onSelectQuestion,
   onUpdateQuestion,
+  onMoveImage,
   onChangeBlockKind,
   onMergeWithPrevious,
   onAddRow,
@@ -531,6 +247,7 @@ export const AnnotatedExamPaperView: React.FC<AnnotatedExamPaperViewProps> = ({
   const [editingScoreId, setEditingScoreId] = useState<string | null>(null);
   const [editingScoreDraft, setEditingScoreDraft] = useState<string>('');
   const [levelFilter, setLevelFilter] = useState<CognitiveLevel | null>(null);
+  const [draggedImage, setDraggedImage] = useState<{ itemId: string; index: number } | null>(null);
   const [fontZoom, setFontZoom] = useState<number>(100);
   const containerRef = useRef<HTMLDivElement | null>(null);
 
@@ -941,20 +658,102 @@ export const AnnotatedExamPaperView: React.FC<AnnotatedExamPaperViewProps> = ({
     }
   };
 
+  const renderImageCard = (item: QuestionItem, blockIndex: number, imgIndex: number) => {
+    const src = item.images?.[imgIndex];
+    if (!src) return null;
+    const up = adjacentTarget(questions, item.id, imgIndex, 'up');
+    const down = adjacentTarget(questions, item.id, imgIndex, 'down');
+    const move = (target: ImageTarget) => {
+      onMoveImage(item.id, imgIndex, target);
+      onSelectQuestion?.(target.itemId);
+    };
+    return (
+      <ResizableIllustrationCard
+        questionId={item.id}
+        questionIndex={blockIndex}
+        imgIndex={imgIndex}
+        src={src}
+        setting={item.imageSettings?.[imgIndex]}
+        allSettings={item.imageSettings}
+        images={item.images}
+        onUpdateQuestion={onUpdateQuestion}
+        onMoveUp={up && (() => move(up))}
+        onMoveDown={down && (() => move(down))}
+        destinations={imageDestinations(questions, item.id).map((d) => ({
+          label: d.label,
+          onSelect: () => move(d.target),
+        }))}
+        // Đổi giao diện ngay trong dragstart sẽ làm Chrome hủy thao tác kéo
+        onMoveDragStart={() => setTimeout(() => setDraggedImage({ itemId: item.id, index: imgIndex }), 0)}
+        onMoveDragEnd={() => setDraggedImage(null)}
+      />
+    );
+  };
+
+  const dropProps = (target: ImageTarget) => ({
+    onDragOver: (e: React.DragEvent<HTMLElement>) => {
+      if (!draggedImage) return;
+      e.preventDefault();
+      e.stopPropagation();
+      e.dataTransfer.dropEffect = 'move';
+      e.currentTarget.dataset.over = 'true';
+    },
+    onDragLeave: (e: React.DragEvent<HTMLElement>) => {
+      delete e.currentTarget.dataset.over;
+    },
+    onDrop: (e: React.DragEvent<HTMLElement>) => {
+      if (!draggedImage) return;
+      e.preventDefault();
+      e.stopPropagation();
+      delete e.currentTarget.dataset.over;
+      onMoveImage(draggedImage.itemId, draggedImage.index, target);
+      onSelectQuestion?.(target.itemId);
+      setDraggedImage(null);
+    },
+  });
+
+  const renderDropZone = (itemId: string, slot: number) => (
+    <div
+      key={`drop-${slot}`}
+      data-drop-slot={slot}
+      {...dropProps({ itemId, slot })}
+      className="h-4 my-0.5 rounded border border-dashed border-amber-400 bg-amber-50 data-[over=true]:bg-amber-300 data-[over=true]:border-amber-600 transition-colors"
+    />
+  );
+
+  /** Chữ của một phương án, có thể kèm ảnh */
+  const renderChoiceText = (item: QuestionItem, blockIndex: number, text: string) =>
+    splitBlockRichSegments(text).map((seg, i) =>
+      seg.type === 'image' && seg.imageIndex !== undefined ? (
+        <div key={i} onClick={(e) => e.stopPropagation()}>
+          {renderImageCard(item, blockIndex, seg.imageIndex)}
+        </div>
+      ) : (
+        <MathText key={i} text={seg.content} />
+      )
+    );
+
   const renderRichBlockBody = (
     item: QuestionItem,
     blockIndex: number,
     text: string,
     textClassName: string,
     prefixNode?: React.ReactNode,
-    allowEmptyText = false
+    allowEmptyText = false,
+    choiceTexts: string[] = []
   ) => {
-    const segments = splitBlockRichSegments(text);
+    const dragging = draggedImage !== null;
+    // Khi đang kéo ảnh: tách từng dòng để thả được vào giữa các dòng
+    const segments = dragging
+      ? contentUnits(text).map((u) => splitBlockRichSegments(u.content)[0])
+      : splitBlockRichSegments(text);
+    let tableCounter = 0;
+    if (dragging) segments.forEach((s) => s.type === 'table' && (s.tableIndex = tableCounter++));
     const hasRich = segments.some((s) => s.type === 'table' || s.type === 'image');
-    const referencedImgIndices = new Set<number>();
+    const referencedImgIndices = imageIndicesIn(text, ...choiceTexts);
     const hasUnrefImages = (item.images?.length || 0) > 0;
 
-    if (!hasRich && !hasUnrefImages) {
+    if (!hasRich && !hasUnrefImages && !dragging) {
       return (
         <div className="leading-relaxed">
           {prefixNode}
@@ -980,10 +779,7 @@ export const AnnotatedExamPaperView: React.FC<AnnotatedExamPaperViewProps> = ({
     }
 
     let prefixRendered = false;
-
-    return (
-      <div className="space-y-1.5">
-        {segments.map((seg, sIdx) => {
+    const renderSegment = (seg: (typeof segments)[number], sIdx: number) => {
           if (seg.type === 'text') {
             const showPrefix = !prefixRendered && Boolean(prefixNode);
             prefixRendered = true;
@@ -1028,27 +824,30 @@ export const AnnotatedExamPaperView: React.FC<AnnotatedExamPaperViewProps> = ({
           if (seg.type === 'image' && seg.imageIndex !== undefined) {
             const showPrefix = !prefixRendered && Boolean(prefixNode);
             prefixRendered = true;
-            referencedImgIndices.add(seg.imageIndex);
-            const src = item.images?.[seg.imageIndex];
-            if (!src) return null;
+            if (!item.images?.[seg.imageIndex]) return null;
             return (
               <div key={sIdx} onClick={(e) => e.stopPropagation()}>
                 {showPrefix ? <div className="mb-1">{prefixNode}</div> : null}
-                <ResizableIllustrationCard
-                  questionId={item.id}
-                  questionIndex={blockIndex}
-                  imgIndex={seg.imageIndex}
-                  src={src}
-                  setting={item.imageSettings?.[seg.imageIndex]}
-                  allSettings={item.imageSettings}
-                  images={item.images}
-                  onUpdateQuestion={onUpdateQuestion}
-                />
+                {renderImageCard(item, blockIndex, seg.imageIndex)}
               </div>
             );
           }
 
           return null;
+    };
+
+    return (
+      <div className="space-y-1.5">
+        {dragging && (item.isQuestionCluster || segments.length === 0) && renderDropZone(item.id, 0)}
+        {segments.map((seg, sIdx) => {
+          const node = renderSegment(seg, sIdx);
+          if (!dragging) return node;
+          return (
+            <React.Fragment key={sIdx}>
+              {node}
+              {renderDropZone(item.id, sIdx + 1)}
+            </React.Fragment>
+          );
         })}
 
         {!prefixRendered && prefixNode && <div>{prefixNode}</div>}
@@ -1059,16 +858,7 @@ export const AnnotatedExamPaperView: React.FC<AnnotatedExamPaperViewProps> = ({
             if (!src || referencedImgIndices.has(iIdx)) return null;
             return (
               <div key={`unref-${iIdx}`} onClick={(e) => e.stopPropagation()}>
-                <ResizableIllustrationCard
-                  questionId={item.id}
-                  questionIndex={blockIndex}
-                  imgIndex={iIdx}
-                  src={src}
-                  setting={item.imageSettings?.[iIdx]}
-                  allSettings={item.imageSettings}
-                  images={item.images}
-                  onUpdateQuestion={onUpdateQuestion}
-                />
+                {renderImageCard(item, blockIndex, iIdx)}
               </div>
             );
           })}
@@ -1825,7 +1615,8 @@ export const AnnotatedExamPaperView: React.FC<AnnotatedExamPaperViewProps> = ({
                               </button>
                             )}
                           </>,
-                          Boolean(parsedMc)
+                          Boolean(parsedMc),
+                          parsedMc?.choices.map((c) => c.text)
                         )}
 
                         {/* Clickable Choices: Buttons OR Statement Dropdowns (dropdown_prefix renders inline before Câu N.) */}
@@ -1839,7 +1630,8 @@ export const AnnotatedExamPaperView: React.FC<AnnotatedExamPaperViewProps> = ({
                               return (
                                 <div
                                   key={c.key}
-                                  className="flex items-baseline gap-0.5 leading-relaxed text-stone-900"
+                                  {...dropProps({ itemId: item.id, choiceKey: c.key })}
+                                  className="flex items-baseline gap-0.5 leading-relaxed text-stone-900 rounded data-[over=true]:bg-amber-200"
                                 >
                                   <InlineBlankDropdown
                                     value={stmtVal}
@@ -1859,7 +1651,7 @@ export const AnnotatedExamPaperView: React.FC<AnnotatedExamPaperViewProps> = ({
                                     {c.key})
                                   </span>
                                   <span className="min-w-0 flex-1">
-                                    <MathText text={c.text} />
+                                    {renderChoiceText(item, idx, c.text)}
                                   </span>
                                 </div>
                               );
@@ -1869,29 +1661,34 @@ export const AnnotatedExamPaperView: React.FC<AnnotatedExamPaperViewProps> = ({
 
                         {parsedMc && parsedMc.displayStyle === 'buttons' && (
                           <div
-                            className={`mt-1.5 pl-1 grid gap-x-2 gap-y-1 ${
-                              parsedMc.layout === '4col'
-                                ? 'grid-cols-2 sm:grid-cols-4'
-                                : parsedMc.layout === '3col'
-                                ? 'grid-cols-1 sm:grid-cols-3'
-                                : parsedMc.layout === '2col'
-                                ? 'grid-cols-1 sm:grid-cols-2'
-                                : 'grid-cols-1'
-                            }`}
+                            className="mt-1.5 pl-1 grid gap-x-2 gap-y-1"
+                            style={{
+                              gridTemplateColumns: `repeat(${columnCount(parsedMc.layout)}, minmax(0, 1fr))`,
+                            }}
                           >
                             {parsedMc.choices.map((c) => {
                               const isChosen = selectedAnswers.includes(c.key);
                               const sep = getChoiceKeySeparator(c.key, matrix.questionFormat);
                               return (
-                                <button
+                                <div
                                   key={c.key}
-                                  type="button"
+                                  role="button"
+                                  tabIndex={0}
+                                  aria-pressed={isChosen}
+                                  {...dropProps({ itemId: item.id, choiceKey: c.key })}
+                                  onKeyDown={(e) => {
+                                    if (e.target !== e.currentTarget || (e.key !== 'Enter' && e.key !== ' ')) return;
+                                    e.preventDefault();
+                                    handleToggleAnswerChoice(item, c.key, selectionMode);
+                                  }}
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     handleToggleAnswerChoice(item, c.key, selectionMode);
                                     onSelectQuestion?.(item.id);
                                   }}
-                                  className={`group/opt text-left flex items-start gap-1.5 px-1.5 py-0.5 rounded-md border transition-all cursor-pointer ${
+                                  className={`group/opt text-left flex items-start gap-1.5 px-1.5 py-0.5 rounded-md border transition-all cursor-pointer data-[over=true]:bg-amber-200 data-[over=true]:border-amber-500 ${
+                                    draggedImage ? 'border-dashed !border-amber-400 ' : ''
+                                  }${
                                     isChosen
                                       ? 'bg-emerald-100/90 border-emerald-400 text-emerald-950 shadow-2xs'
                                       : 'border-transparent hover:bg-emerald-50/70 hover:border-emerald-200 text-stone-900'
@@ -1916,10 +1713,10 @@ export const AnnotatedExamPaperView: React.FC<AnnotatedExamPaperViewProps> = ({
                                     {c.key}
                                     {!isChosen ? sep : ''}
                                   </span>
-                                  <span className={isChosen ? 'font-semibold' : ''}>
-                                    <MathText text={c.text} />
+                                  <span className={`min-w-0 ${isChosen ? 'font-semibold' : ''}`}>
+                                    {renderChoiceText(item, idx, c.text)}
                                   </span>
-                                </button>
+                                </div>
                               );
                             })}
                           </div>
@@ -1931,6 +1728,38 @@ export const AnnotatedExamPaperView: React.FC<AnnotatedExamPaperViewProps> = ({
                             className="mt-1.5 pt-1.5 border-t border-amber-200/70 flex flex-wrap items-center gap-1.5 font-sans text-[10px] no-print print:hidden"
                             onClick={(e) => e.stopPropagation()}
                           >
+                            {canChooseRows(parsedMc) && (
+                              <span
+                                className="inline-flex items-center gap-1 mr-1"
+                                role="group"
+                                aria-label="Số dòng trình bày phương án"
+                              >
+                                <span className="text-stone-500 font-medium">Phương án:</span>
+                                {(
+                                  (parsedMc.choices.length === 4
+                                    ? [['1_row', '1 dòng'], ['2_rows', '2 dòng'], ['4_rows', '4 dòng']]
+                                    : [['1_row', '1 dòng'], ['4_rows', '3 dòng']]) as Array<[RowLayout, string]>
+                                ).map(([value, label]) => {
+                                  const active = currentRows(parsedMc) === value;
+                                  return (
+                                    <button
+                                      key={value}
+                                      type="button"
+                                      aria-pressed={active}
+                                      onClick={() => onUpdateQuestion(item.id, { choiceLayout: value })}
+                                      className={`px-2 py-0.5 rounded border font-semibold cursor-pointer transition-colors ${
+                                        active
+                                          ? 'bg-blue-600 text-white border-blue-600'
+                                          : 'bg-white text-stone-700 border-stone-300 hover:bg-blue-50 hover:border-blue-300'
+                                      }`}
+                                      title={`Xếp các phương án thành ${label}; file Word và các mã đề trộn giữ nguyên cách xếp này`}
+                                    >
+                                      {label}
+                                    </button>
+                                  );
+                                })}
+                              </span>
+                            )}
                             <span className="text-stone-500 font-medium inline-flex items-center gap-1">
                               <HelpCircle className="w-3 h-3" />
                               Dạng câu:

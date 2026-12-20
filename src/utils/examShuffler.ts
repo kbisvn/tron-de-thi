@@ -1,5 +1,6 @@
 import { QuestionItem, QuestionMatrixData } from '../types';
 import { deriveQuestionMatrix } from './matrixHelper';
+import { parseMultipleChoiceDisplay } from './questionView';
 
 export type AnswerMarkMode = 'none' | 'red' | 'underline' | 'red_underline' | 'highlight';
 
@@ -81,16 +82,6 @@ function cloneQuestionItem(item: QuestionItem): QuestionItem {
   };
 }
 
-/**
- * Replace tables (\begin{tabular}...\end{tabular} or <table>...</table>) with same-length placeholders
- * so A. / B. / C. / D. parsing never triggers on content inside tables.
- */
-function maskTables(text: string): string {
-  return text
-    .replace(/\\begin\{tabular\}[\s\S]*?\\end\{tabular\}/gi, (m) => ' '.repeat(m.length))
-    .replace(/<table[\s\S]*?<\/table>/gi, (m) => ' '.repeat(m.length));
-}
-
 interface ParsedFourChoices {
   stemPrefix: string;
   choices: Array<{ originalKey: string; text: string }>;
@@ -104,48 +95,14 @@ function parseShuffleableChoices(
 ): ParsedFourChoices | null {
   if (format !== 'Trắc nghiệm' || !rawText) return null;
 
-  const masked = maskTables(rawText);
-  const pattern = /(?:^|\s|\n)([ABCD])\.\s+/g;
-  const matches: Array<{ key: string; start: number; contentStart: number }> = [];
-  let m: RegExpExecArray | null;
-  while ((m = pattern.exec(masked)) !== null) {
-    matches.push({
-      key: m[1],
-      start: m.index,
-      contentStart: m.index + m[0].length,
-    });
-  }
-
-  const firstAIdx = matches.findIndex((x) => x.key === 'A');
-  if (firstAIdx < 0) return null;
-
-  const candidate = matches.slice(firstAIdx);
+  // Dùng chung bộ tách với màn hình và Word để mã đề trộn khớp với đề đã chỉnh
+  const view = parseMultipleChoiceDisplay(rawText);
+  if (!view || view.choices.length !== 4) return null;
+  if (view.choices.some((c) => /\\begin\{tabular\}|<table/i.test(c.text))) return null;
+  const stemPrefix = view.stem;
+  const choices = view.choices.map((c) => ({ originalKey: c.key, text: c.text }));
   const keys = ['A', 'B', 'C', 'D'];
-  const picked: Array<{ key: string; start: number; contentStart: number }> = [];
-  for (const key of keys) {
-    const found = candidate.find(
-      (c) => c.key === key && (picked.length === 0 || c.start > picked[picked.length - 1].start)
-    );
-    if (!found) return null;
-    picked.push(found);
-  }
 
-  // Only allow clean A/B/C/D at the end of the question without trailing tables
-  const tailSlice = rawText.slice(picked[0].start);
-  if (/\\begin\{tabular\}|<table/i.test(tailSlice)) {
-    return null;
-  }
-
-  const stemPrefix = rawText.slice(0, picked[0].start).trimEnd();
-  const choices = picked.map((p, idx) => {
-    const end = idx < picked.length - 1 ? picked[idx + 1].start : rawText.length;
-    return {
-      originalKey: p.key,
-      text: rawText.slice(p.contentStart, end).replace(/\s+/g, ' ').trim(),
-    };
-  });
-
-  if (choices.some((c) => !c.text)) return null;
   if (choices.some((c) => CHOICE_TRAP_REGEX.test(c.text))) return null;
 
   return {
@@ -241,6 +198,8 @@ function shuffleItemChoices(item: QuestionItem, subjectAndGrade?: string): Quest
   return {
     ...item,
     rawText: updatedRawText,
+    // Có choices mà thiếu phần dẫn riêng thì Word sẽ in phương án hai lần
+    cleanedQuestionText: parsed.stemPrefix,
     choices: rebuiltChoices,
     correctAnswers: updatedCorrectAnswers,
   };

@@ -35,7 +35,6 @@ interface ExamMatrixViewProps {
   onMoveRow?: (index: number, direction: 'up' | 'down') => void;
   onReorderRows?: (sourceIndex: number, destinationIndex: number) => void;
   onDuplicateRow?: (index: number) => void;
-  onLoadSample?: (sampleId: string) => void;
   onResetEmptyMatrix?: () => void;
   onPrint?: () => void;
   onEditHeader?: () => void;
@@ -56,7 +55,6 @@ export default function ExamMatrixView({
   onMoveRow = () => {},
   onReorderRows = () => {},
   onDuplicateRow = () => {},
-  onLoadSample,
   onResetEmptyMatrix,
   onPrint,
   onEditHeader,
@@ -70,7 +68,6 @@ export default function ExamMatrixView({
   const [isExportingWord, setIsExportingWord] = useState<boolean>(false);
   const [activeInsertMenuIndex, setActiveInsertMenuIndex] = useState<number | null>(null);
   const [isSectionPresetMenuOpen, setIsSectionPresetMenuOpen] = useState(false);
-  const [isSampleMenuOpen, setIsSampleMenuOpen] = useState(false);
 
   // Drag and drop state for row reordering
   const [draggedIdx, setDraggedIdx] = useState<number | null>(null);
@@ -354,75 +351,20 @@ export default function ExamMatrixView({
             <span>+ Câu hỏi chùm</span>
           </button>
 
-          {/* Sample Preset Dropdown */}
-          {onLoadSample && (
-            <div className="relative">
-              <button
-                type="button"
-                onClick={() => setIsSampleMenuOpen(!isSampleMenuOpen)}
-                className="text-xs bg-stone-100 hover:bg-stone-200 text-stone-700 px-3 py-1.5 rounded-lg border border-stone-300 transition-colors flex items-center gap-1 cursor-pointer font-medium"
-                title="Nạp cấu trúc ma trận mẫu"
-              >
-                <Layers className="w-3.5 h-3.5 text-stone-500" />
-                <span>Nạp mẫu đề</span>
-                <ChevronDown className="w-3 h-3 text-stone-400" />
-              </button>
-
-              {isSampleMenuOpen && (
-                <div
-                  className="absolute right-0 mt-1 w-60 bg-white rounded-lg shadow-xl border border-stone-200 py-1.5 z-40 text-xs font-sans"
-                  onMouseLeave={() => setIsSampleMenuOpen(false)}
-                >
-                  <div className="px-3 py-1 font-semibold text-stone-500 text-[10px] uppercase border-b border-stone-100">
-                    Mẫu ma trận có sẵn:
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onLoadSample('khtn_lop6_kinhbac');
-                      setIsSampleMenuOpen(false);
-                    }}
-                    className="w-full text-left px-3 py-1.5 hover:bg-stone-100 text-stone-800 cursor-pointer"
-                  >
-                    Khoa học tự nhiên 6 (Kinh Bắc)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onLoadSample('toan_hoc_ky1_10');
-                      setIsSampleMenuOpen(false);
-                    }}
-                    className="w-full text-left px-3 py-1.5 hover:bg-stone-100 text-stone-800 cursor-pointer"
-                  >
-                    Toán 10 - Học kỳ 1 (KNTT)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onLoadSample('ngu_van_giua_ky_11');
-                      setIsSampleMenuOpen(false);
-                    }}
-                    className="w-full text-left px-3 py-1.5 hover:bg-stone-100 text-stone-800 cursor-pointer"
-                  >
-                    Ngữ văn 11 (Chùm đọc hiểu & Làm văn)
-                  </button>
-                  {onResetEmptyMatrix && (
-                    <div className="border-t border-stone-100 mt-1 pt-1">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onResetEmptyMatrix();
-                          setIsSampleMenuOpen(false);
-                        }}
-                        className="w-full text-left px-3 py-1.5 hover:bg-rose-50 text-rose-700 cursor-pointer"
-                      >
-                        Tạo ma trận trống mới
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
+          {onResetEmptyMatrix && (
+            <button
+              type="button"
+              onClick={() => {
+                if (window.confirm('Xóa toàn bộ đề và ma trận đang có để tạo ma trận trống mới?')) {
+                  onResetEmptyMatrix();
+                }
+              }}
+              className="text-xs bg-stone-100 hover:bg-rose-50 text-stone-700 hover:text-rose-700 px-3 py-1.5 rounded-lg border border-stone-300 transition-colors flex items-center gap-1 cursor-pointer font-medium"
+              title="Bắt đầu lại từ một ma trận trống"
+            >
+              <Layers className="w-3.5 h-3.5" />
+              <span>Ma trận trống</span>
+            </button>
           )}
 
           {/* Export Word Button */}

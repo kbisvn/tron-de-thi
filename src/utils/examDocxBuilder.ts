@@ -24,6 +24,15 @@ import { saveAs } from 'file-saver';
 import { ExamHeaderConfig, ImageSetting, QuestionItem, QuestionMatrixData } from '../types';
 import { deriveQuestionMatrix } from './matrixHelper';
 import { normalizeVietnameseText } from './vietnameseNormalizer';
+import { convertLatexExprToReadable } from './math/readable';
+import {
+  ColumnLayout,
+  getChoiceKeySeparator,
+  imageIndicesIn,
+  resolveChoicesForDisplay,
+  stripLeadingLabelAndScore,
+  visibleLength,
+} from './questionView';
 import { AnswerMarkMode, ShuffledExamVariant } from './examShuffler';
 import { isLikelyFormulaImage } from './formulaImageClassifier';
 import { latexToDocxMath, MATH_TOKEN, stripMathDelimiters } from './math/latexToOmml';
@@ -129,11 +138,6 @@ function maskMath(text: string, split: (masked: string) => string[]): string[] {
   return split(masked).map((part) => part.replace(/\uE000(\d+)\uE001/g, (_, i) => math[Number(i)]));
 }
 
-/** Độ dài nhìn thấy của phương án (LaTeX dài hơn nhiều so với công thức khi in) */
-function visibleLength(text: string): number {
-  return latexToReadableUnicode(text).length;
-}
-
 function parseTableRows(tableCode: string): string[][] {
   const trimmed = tableCode.trim();
   let rawRows: string[] = [];
@@ -160,175 +164,6 @@ function parseTableRows(tableCode: string): string[][] {
   return rawRows.map((rowStr) =>
     maskMath(rowStr, (masked) => masked.split(/(?<!\\)&/)).map((c) => c.trim().replace(/\\&/g, '&'))
   );
-}
-
-function stripLeadingLabelAndScore(raw: string): string {
-  let text = normalizeVietnameseText(raw || '').trim();
-  text = text.replace(
-    /^(?:Câu|Bài|Question|Câu\s+hỏi)\s*\d+\s*[:.)\-–]?\s*/i,
-    ''
-  );
-  text = text.replace(
-    /^\(\s*[0-9]+(?:[.,][0-9]+)?\s*(?:điểm|đ|pt|pts|marks?)\s*\)\s*[:.\-]?\s*/i,
-    ''
-  );
-  return text.trim();
-}
-
-function formatScoreTag(score: number): string {
-  const rounded = Math.round(Number(score || 0) * 100) / 100;
-  const str = rounded.toString().replace('.', ',');
-  return rounded < 1 ? `(${str}đ)` : `(${str} điểm)`;
-}
-
-function maskTablesForChoices(text: string): string {
-  return text
-    .replace(/\\begin\{tabular\}[\s\S]*?\\end\{tabular\}/gi, (m) => ' '.repeat(m.length))
-    .replace(/<table[\s\S]*?<\/table>/gi, (m) => ' '.repeat(m.length));
-}
-
-interface ParsedChoicesForDocx {
-  stem: string;
-  choices: Array<{ key: string; text: string }>;
-  sep: '.' | ')' | '';
-  layout: '4col' | '3col' | '2col' | '1col';
-  displayStyle?: 'buttons' | 'dropdown_prefix' | 'dropdown_statements';
-}
-
-function resolveDocxChoiceDisplay(
-  item: QuestionItem,
-  choices: Array<{ key: string; text: string }>,
-  format: QuestionMatrixData['questionFormat']
-): 'buttons' | 'dropdown_prefix' | 'dropdown_statements' {
-  if (
-    item.choiceDisplay === 'buttons' ||
-    item.choiceDisplay === 'dropdown_prefix' ||
-    item.choiceDisplay === 'dropdown_statements'
-  ) {
-    return item.choiceDisplay;
-  }
-  const isBoolDS =
-    choices.length === 2 &&
-    choices.every((c) => c.key === 'Đ' || c.key === 'S');
-  if (isBoolDS) return 'dropdown_prefix';
-  const isTF =
-    format === 'Đúng/Sai' &&
-    choices.length >= 2 &&
-    choices.every((c) => /^[a-h]$/i.test(c.key));
-  if (isTF) return 'dropdown_statements';
-  const isImageMatching =
-    choices.length >= 2 &&
-    choices.every((c) => /^Hình\s+[A-Z0-9]+$/i.test(c.text.trim()));
-  if (isImageMatching || choices.length >= 5) return 'dropdown_prefix';
-  return 'buttons';
-}
-
-function resolveChoicesForDocx(
-  item: QuestionItem,
-  cleanBody: string,
-  format: QuestionMatrixData['questionFormat']
-): ParsedChoicesForDocx | null {
-  if (Array.isArray(item.choices) && item.choices.length >= 2) {
-    const valid = item.choices.filter(
-      (c) => c && String(c.key || '').trim() && String(c.text || '').trim()
-    );
-    if (valid.length >= 2) {
-      const isTF = format === 'Đúng/Sai' && valid.every((c) => /^[a-h]$/i.test(c.key));
-      const isBoolDS = valid.length === 2 && valid.every((c) => c.key === 'Đ' || c.key === 'S');
-      const sep: '.' | ')' | '' = isTF ? ')' : isBoolDS ? '' : '.';
-      const maxLen = Math.max(...valid.map((c) => visibleLength(c.text)));
-      const layout: '4col' | '3col' | '2col' | '1col' = isTF
-        ? '1col'
-        : valid.length === 2
-        ? '2col'
-        : valid.length === 3
-        ? maxLen <= 24
-          ? '3col'
-          : '1col'
-        : valid.length === 4
-        ? maxLen <= 18
-          ? '4col'
-          : maxLen <= 40
-          ? '2col'
-          : '1col'
-        : maxLen <= 16
-        ? '4col'
-        : maxLen <= 28
-        ? '3col'
-        : '2col';
-      const stem =
-        item.cleanedQuestionText !== undefined
-          ? stripLeadingLabelAndScore(item.cleanedQuestionText)
-          : cleanBody;
-      return {
-        stem,
-        choices: valid,
-        sep,
-        layout,
-        displayStyle: resolveDocxChoiceDisplay(item, valid, format),
-      };
-    }
-  }
-  const parsed = parseChoicesForDocx(cleanBody, format);
-  if (!parsed) return null;
-  return {
-    ...parsed,
-    displayStyle: resolveDocxChoiceDisplay(item, parsed.choices, format),
-  };
-}
-
-function parseChoicesForDocx(
-  text: string,
-  format: QuestionMatrixData['questionFormat']
-): ParsedChoicesForDocx | null {
-  if (!text) return null;
-  if (format !== 'Trắc nghiệm' && format !== 'Đúng/Sai') return null;
-
-  const isTF = format === 'Đúng/Sai';
-  const expected = isTF ? ['a', 'b', 'c', 'd'] : ['A', 'B', 'C', 'D'];
-  const sep: '.' | ')' = isTF ? ')' : '.';
-  const pattern = isTF ? /(?:^|\s|\n)([abcd])\)\s+/g : /(?:^|\s|\n)([ABCD])\.\s+/g;
-
-  const masked = maskTablesForChoices(text);
-  const matches: Array<{ key: string; start: number; contentStart: number }> = [];
-  let m: RegExpExecArray | null;
-  while ((m = pattern.exec(masked)) !== null) {
-    matches.push({ key: m[1], start: m.index, contentStart: m.index + m[0].length });
-  }
-
-  const firstIdx = matches.findIndex((x) => x.key === expected[0]);
-  if (firstIdx < 0) return null;
-  const candidate = matches.slice(firstIdx);
-  const picked: Array<{ key: string; start: number; contentStart: number }> = [];
-  for (const key of expected) {
-    const hit = candidate.find(
-      (c) => c.key === key && (picked.length === 0 || c.start > picked[picked.length - 1].start)
-    );
-    if (!hit) return null;
-    picked.push(hit);
-  }
-
-  const stem = text.slice(0, picked[0].start).trim();
-  const choices = picked.map((p, idx) => {
-    const end = idx < picked.length - 1 ? picked[idx + 1].start : text.length;
-    return {
-      key: p.key,
-      text: text.slice(p.contentStart, end).replace(/\s+/g, ' ').trim(),
-    };
-  });
-
-  if (choices.some((c) => !c.text)) return null;
-
-  const maxLen = Math.max(...choices.map((c) => visibleLength(c.text)));
-  const layout: '4col' | '3col' | '2col' | '1col' = isTF
-    ? '1col'
-    : maxLen <= 18
-    ? '4col'
-    : maxLen <= 40
-    ? '2col'
-    : '1col';
-
-  return { stem, choices, sep, layout };
 }
 
 function dataUrlToBytes(dataUrl: string): { bytes: Uint8Array; type: 'png' | 'jpg' | 'gif' } | null {
@@ -450,7 +285,8 @@ function measureImageSize(src: string): Promise<{ width: number; height: number 
 async function buildInlineRuns(
   text: string,
   item: QuestionItem,
-  style: Parameters<typeof createStyledTextRuns>[1]
+  style: Parameters<typeof createStyledTextRuns>[1],
+  illustrationMaxWidth = 0
 ): Promise<ParagraphChild[]> {
   const runs: ParagraphChild[] = [];
   for (const part of text.split(/(\[(?:img|image):\d+\])/gi)) {
@@ -464,7 +300,22 @@ async function buildInlineRuns(
     const img = src
       ? await buildInlineFormulaImage(src, item.imageSettings?.[Number(idx)], style?.size || 24)
       : null;
-    if (img) runs.push(img);
+    if (img) {
+      runs.push(img);
+    } else if (src && illustrationMaxWidth > 0) {
+      // Hình minh họa là một phương án trả lời: đặt ngay sau A. B. C. D.
+      const width = Math.min(illustrationMaxWidth, item.imageSettings?.[Number(idx)]?.width || 140);
+      const pic = await prepareImageForDocx(src, width);
+      if (pic) {
+        runs.push(
+          new ImageRun({
+            data: pic.data,
+            transformation: { width: pic.width, height: pic.height },
+            type: pic.type,
+          })
+        );
+      }
+    }
   }
   return runs;
 }
@@ -473,78 +324,6 @@ function getAlignmentFromSetting(align?: ImageSetting['align']) {
   if (align === 'left') return AlignmentType.LEFT;
   if (align === 'right') return AlignmentType.RIGHT;
   return AlignmentType.CENTER;
-}
-
-const SUPERSCRIPT_MAP: Record<string, string> = {
-  '0': '⁰',
-  '1': '¹',
-  '2': '²',
-  '3': '³',
-  '4': '⁴',
-  '5': '⁵',
-  '6': '⁶',
-  '7': '⁷',
-  '8': '⁸',
-  '9': '⁹',
-  '+': '⁺',
-  '-': '⁻',
-  'n': 'ⁿ',
-};
-
-const SUBSCRIPT_MAP: Record<string, string> = {
-  '0': '₀',
-  '1': '₁',
-  '2': '₂',
-  '3': '₃',
-  '4': '₄',
-  '5': '₅',
-  '6': '₆',
-  '7': '₇',
-  '8': '₈',
-  '9': '₉',
-};
-
-function convertLatexExprToReadable(expr: string): string {
-  let s = expr.trim();
-  s = s.replace(/\\(?:text|mathrm|mathbf|mathit)\{([^{}]*)\}/g, '$1');
-  s = s.replace(/\\(?:d?frac)\{([^{}]*)\}\{([^{}]*)\}/g, '($1)/($2)');
-  s = s.replace(/\\sqrt\{([^{}]*)\}/g, '√($1)');
-  s = s
-    .replace(/\\cdot/g, '·')
-    .replace(/\\times/g, '×')
-    .replace(/\\div/g, '÷')
-    .replace(/\\pm/g, '±')
-    .replace(/\\le(?:q)?/g, '≤')
-    .replace(/\\ge(?:q)?/g, '≥')
-    .replace(/\\ne(?:q)?/g, '≠')
-    .replace(/\\approx/g, '≈')
-    .replace(/\\infty/g, '∞')
-    .replace(/\\pi/g, 'π')
-    .replace(/\\alpha/g, 'α')
-    .replace(/\\beta/g, 'β')
-    .replace(/\\degree|\\circ/g, '°')
-    .replace(/\\,/g, ' ')
-    .replace(/\\;/g, ' ')
-    .replace(/\\quad/g, '  ')
-    .replace(/\\left|\\right/g, '');
-  s = s.replace(/\^\{([0-9+\-n]+)\}/g, (_, g: string) =>
-    g.split('').map((ch) => SUPERSCRIPT_MAP[ch] ?? ch).join('')
-  );
-  s = s.replace(/\^([0-9n])/g, (_, ch: string) => SUPERSCRIPT_MAP[ch] ?? `^${ch}`);
-  s = s.replace(/_\{([0-9]+)\}/g, (_, g: string) =>
-    g.split('').map((ch) => SUBSCRIPT_MAP[ch] ?? ch).join('')
-  );
-  s = s.replace(/_([0-9])/g, (_, ch: string) => SUBSCRIPT_MAP[ch] ?? `_${ch}`);
-  // Simplify trivial parenthesized single-token fractions like (1)/(2025) -> 1/2025
-  s = s.replace(/\(([a-zA-Z0-9]+)\)\/\(([a-zA-Z0-9]+)\)/g, '$1/$2');
-  return s.replace(/[{}]/g, '').replace(/\s+/g, ' ').trim();
-}
-
-function latexToReadableUnicode(text: string): string {
-  if (!text || !text.includes('$')) return text;
-  return text
-    .replace(/\$\$([\s\S]*?)\$\$/g, (_, m: string) => convertLatexExprToReadable(m))
-    .replace(/\$([^\$\n]+?)\$/g, (_, m: string) => convertLatexExprToReadable(m));
 }
 
 function createStyledTextRuns(
@@ -606,13 +385,15 @@ function createStyledTextRuns(
   return runs;
 }
 
-function buildChoiceTextRuns(
+async function buildChoiceTextRuns(
   key: string,
-  sep: '.' | ')' | '',
+  sep: string,
   text: string,
   isCorrect: boolean,
-  markMode: AnswerMarkMode
-): ParagraphChild[] {
+  markMode: AnswerMarkMode,
+  item: QuestionItem,
+  maxImageWidth: number
+): Promise<ParagraphChild[]> {
   const activeMark = isCorrect && markMode !== 'none';
   const useRed = activeMark && (markMode === 'red' || markMode === 'red_underline');
   const useUnderline = activeMark && (markMode === 'underline' || markMode === 'red_underline');
@@ -628,13 +409,13 @@ function buildChoiceTextRuns(
       underline: useUnderline,
       highlightBg,
     }),
-    ...createStyledTextRuns(text, {
+    ...(await buildInlineRuns(text, item, {
       bold: activeMark,
       size: 24,
       color,
       underline: useUnderline,
       highlightBg,
-    }),
+    }, maxImageWidth)),
   ];
 }
 
@@ -962,39 +743,42 @@ function buildOfficialHeaderElements(
   return elements;
 }
 
-function buildChoicesGrid(
+async function buildChoicesGrid(
   choices: Array<{ key: string; text: string }>,
-  sep: '.' | ')' | '',
-  layout: '4col' | '3col' | '2col' | '1col',
+  sep: string,
+  layout: ColumnLayout,
   correctAnswers: string[],
-  markMode: AnswerMarkMode
-): Array<Paragraph | Table> {
-  if (layout === '1col') {
-    return choices.map(
-      (c) =>
-        new Paragraph({
-          spacing: { before: 20, after: 30 },
-          indent: { left: 260 },
-          children: buildChoiceTextRuns(
-            c.key,
-            sep,
-            c.text,
-            correctAnswers.includes(c.key),
-            markMode
-          ),
-        })
+  markMode: AnswerMarkMode,
+  item: QuestionItem
+): Promise<Array<Paragraph | Table>> {
+  const colCount = Number(layout[0]);
+  const colW = Math.floor(9360 / colCount);
+  const maxImageWidth = Math.round(colW / 15) - 40; // twip -> px, chừa chỗ cho "A. "
+  const runsOf = (c: { key: string; text: string }) =>
+    buildChoiceTextRuns(c.key, sep, c.text, correctAnswers.includes(c.key), markMode, item, maxImageWidth);
+
+  if (colCount === 1) {
+    return Promise.all(
+      choices.map(
+        async (c) =>
+          new Paragraph({
+            spacing: { before: 20, after: 30 },
+            indent: { left: 60 },
+            children: await runsOf(c),
+          })
+      )
     );
   }
 
-  const colCount = layout === '4col' ? 4 : layout === '3col' ? 3 : 2;
-  const colW = Math.floor(9360 / colCount);
-
   // Phương án ngắn: đặt cả hàng trong một đoạn văn bằng tab để A, B, C, D luôn chung một đường chân chữ,
   // kể cả khi A là phân số còn B là số thường. Ước lượng ~6,3pt mỗi ký tự cỡ 12.
-  const fitsColumn = choices.every((c) => (visibleLength(c.text) + 3) * 6.3 < colW / 20 - 6);
+  const fitsColumn = choices.every(
+    (c) => imageIndicesIn(c.text).size === 0 && (visibleLength(c.text) + 3) * 6.3 < colW / 20 - 6
+  );
   if (fitsColumn) {
     const paragraphs: Paragraph[] = [];
     for (let i = 0; i < choices.length; i += colCount) {
+      const row = await Promise.all(choices.slice(i, i + colCount).map(runsOf));
       paragraphs.push(
         new Paragraph({
           spacing: { before: 20, after: 30 },
@@ -1003,39 +787,30 @@ function buildChoicesGrid(
             type: TabStopType.LEFT,
             position: 60 + colW * (k + 1),
           })),
-          children: choices.slice(i, i + colCount).flatMap((c, k) => [
+          children: row.flatMap((runs, k) => [
             ...(k > 0 ? [new TextRun({ children: [new Tab()], font: FONT_NAME, size: 24 })] : []),
-            ...buildChoiceTextRuns(c.key, sep, c.text, correctAnswers.includes(c.key), markMode),
+            ...runs,
           ]),
         })
       );
     }
     return paragraphs;
   }
-  const rows: TableRow[] = [];
 
+  const hasPicture = choices.some((c) => imageIndicesIn(c.text).size > 0);
+  const rows: TableRow[] = [];
   for (let i = 0; i < choices.length; i += colCount) {
-    const slice = choices.slice(i, i + colCount);
-    const cells = slice.map(
-      (c) =>
-        new TableCell({
-          width: { size: colW, type: WidthType.DXA },
-          borders: ALL_NO_BORDERS,
-          margins: { top: 20, bottom: 20, left: 60, right: 60 },
-          verticalAlign: VerticalAlign.CENTER,
-          children: [
-            new Paragraph({
-              spacing: { before: 0, after: 0 },
-              children: buildChoiceTextRuns(
-                c.key,
-                sep,
-                c.text,
-                correctAnswers.includes(c.key),
-                markMode
-              ),
-            }),
-          ],
-        })
+    const cells = await Promise.all(
+      choices.slice(i, i + colCount).map(
+        async (c) =>
+          new TableCell({
+            width: { size: colW, type: WidthType.DXA },
+            borders: ALL_NO_BORDERS,
+            margins: { top: 20, bottom: 20, left: 60, right: 60 },
+            verticalAlign: hasPicture ? VerticalAlign.TOP : VerticalAlign.CENTER,
+            children: [new Paragraph({ spacing: { before: 0, after: 0 }, children: await runsOf(c) })],
+          })
+      )
     );
     while (cells.length < colCount) {
       cells.push(
@@ -1087,7 +862,7 @@ export async function buildExamDocxBlob(
 
     if (item.isQuestionCluster) {
       const segments = splitRichSegments(item.rawText || '', item.imageSettings);
-      const referencedImgs = new Set<number>();
+      const referencedImgs = imageIndicesIn(item.rawText || '');
       for (const seg of segments) {
         if (seg.type === 'text') {
           docChildren.push(
@@ -1124,12 +899,11 @@ export async function buildExamDocxBlob(
     const matrix =
       item.matrix ||
       deriveQuestionMatrix(item.rawText, item.choices, headerConfig.subjectAndGrade);
-    const scoreVal = matrix.score !== undefined ? Number(matrix.score) : 0.25;
     const cleanBody = stripLeadingLabelAndScore(item.rawText);
-    const parsedChoices = resolveChoicesForDocx(item, cleanBody, matrix.questionFormat);
+    const parsedChoices = resolveChoicesForDisplay(item, cleanBody, matrix.questionFormat);
     const stemRaw = parsedChoices ? parsedChoices.stem : cleanBody;
     const segments = splitRichSegments(stemRaw, item.imageSettings);
-    const referencedImgs = new Set<number>();
+    const referencedImgs = imageIndicesIn(stemRaw, ...(parsedChoices?.choices.map((c) => c.text) || []));
     const correctAnswers = Array.isArray(item.correctAnswers) ? item.correctAnswers : [];
 
     const isDropdownPrefix = parsedChoices?.displayStyle === 'dropdown_prefix';
@@ -1161,12 +935,6 @@ export async function buildExamDocxBlob(
         text: `Câu ${currentNum}. `,
         font: FONT_NAME,
         size: 24,
-        bold: true,
-      }),
-      new TextRun({
-        text: `${formatScoreTag(scoreVal)} `,
-        font: FONT_NAME,
-        size: 23,
         bold: true,
       }),
     ];
@@ -1261,20 +1029,21 @@ export async function buildExamDocxBlob(
                 size: 24,
                 bold: true,
               }),
-              ...createStyledTextRuns(c.text, { size: 24 }),
+              ...(await buildInlineRuns(c.text, item, { size: 24 }, 300)),
             ],
           })
         );
       }
     } else if (parsedChoices && !isDropdownPrefix) {
       docChildren.push(
-        ...buildChoicesGrid(
+        ...(await buildChoicesGrid(
           parsedChoices.choices,
-          parsedChoices.sep,
+          getChoiceKeySeparator(parsedChoices.choices[0].key, matrix.questionFormat),
           parsedChoices.layout,
           correctAnswers,
-          answerMarkMode
-        )
+          answerMarkMode,
+          item
+        ))
       );
     }
   }
