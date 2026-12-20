@@ -1766,18 +1766,23 @@ CÁC DẠNG KHÔNG CHUẨN BẮT BUỘC NHẬN DIỆN TỐT:
 2. Câu hỏi Đúng/Sai ĐƠN LẺ (phán đoán đúng/sai một mệnh đề):
    Ví dụ tiêu đề phần/chùm ghi "phán đoán đúng (v) sai (x)" hoặc cuối câu có "( )" / "[ ]" / "Đúng/Sai":
    "6. ★ 周经理换办公室了。（ ）"
-   -> isObjective: true, questionFormat: "Trắc nghiệm", selectionMode: "single", stem: "★ 周经理换办公室了。", choices: [{key:"Đ", text:"Đúng (v)"}, {key:"S", text:"Sai (x)"}]
+   -> isObjective: true, questionFormat: "Trắc nghiệm", selectionMode: "single", choiceDisplay: "dropdown_prefix", stem: "★ 周经理换办公室了。", choices: [{key:"Đ", text:"Đúng (v)"}, {key:"S", text:"Sai (x)"}]
    (Nếu đề không ghi (v)/(x) thì text chỉ cần "Đúng" / "Sai").
-3. Câu hỏi Đúng/Sai NHIỀU mệnh đề a), b), c), d):
-   -> isObjective: true, questionFormat: "Đúng/Sai", selectionMode: "multiple", stem: phần dẫn, choices: [{key:"a", text:"..."}, {key:"b", text:"..."}, {key:"c", text:"..."}, {key:"d", text:"..."}].
-4. Câu hỏi ghép hình / chọn đáp án từ danh sách chung (matching A-E, A-F, ...):
+3. Câu hỏi Đúng/Sai NHIỀU mệnh đề a), b), c), d) (ví dụ PHẦN II đề THPT 2025: "Trong mỗi ý a), b), c), d) ở mỗi câu, thí sinh chọn đúng hoặc sai"):
+   -> isObjective: true, questionFormat: "Đúng/Sai", selectionMode: "multiple", choiceDisplay: "dropdown_statements", stem: phần dẫn, choices: [{key:"a", text:"..."}, {key:"b", text:"..."}, {key:"c", text:"..."}, {key:"d", text:"..."}].
+4. Câu hỏi ghép hình / chọn đáp án từ danh sách chung cho nhiều câu hỏi (matching A-E, A-F, ...):
    Ví dụ phần/chùm ghi "Nghe đoạn hội thoại và chọn hình ảnh tương ứng" với các hình A, B, C, D, E và câu 1..5 chỉ có số câu hoặc ô vuông □:
-   -> isObjective: true, questionFormat: "Trắc nghiệm", selectionMode: "single", stem: giữ nguyên (ví dụ "Chọn hình ảnh tương ứng với nội dung nghe" nếu trống hoàn toàn), choices: [{key:"A", text:"Hình A"}, {key:"B", text:"Hình B"}, {key:"C", text:"Hình C"}, {key:"D", text:"Hình D"}, {key:"E", text:"Hình E"}].
+   -> isObjective: true, questionFormat: "Trắc nghiệm", selectionMode: "single", choiceDisplay: "dropdown_prefix", stem: giữ nguyên (ví dụ "Chọn hình ảnh tương ứng với nội dung nghe" nếu trống hoàn toàn), choices: [{key:"A", text:"Hình A"}, {key:"B", text:"Hình B"}, {key:"C", text:"Hình C"}, {key:"D", text:"Hình D"}, {key:"E", text:"Hình E"}].
 5. Câu hỏi điền từ vào chỗ trống từ NGÂN HÀNG TỪ chung trong ngữ liệu chùm (word bank / cloze):
    Ví dụ ngữ liệu chùm có: "A.重要 B.电梯 C.班 D.离开 E.以前 F同事 G.刚才" (dù thiếu dấu chấm như "F同事"), và câu 21..27 có chỗ trống "( )":
-   -> isObjective: true, questionFormat: "Trắc nghiệm", selectionMode: "single", stem: giữ nguyên câu có chỗ trống (lưu ý KHÔNG nhầm tên nhân vật hội thoại "A:" / "B:" thành phương án trắc nghiệm!), choices: [{key:"A", text:"重要"}, {key:"B", text:"电梯"}, ..., {key:"G", text:"刚才"}].
+   -> isObjective: true, questionFormat: "Trắc nghiệm", selectionMode: "single", choiceDisplay: "dropdown_prefix", stem: giữ nguyên câu có chỗ trống (lưu ý KHÔNG nhầm tên nhân vật hội thoại "A:" / "B:" thành phương án trắc nghiệm!), choices: [{key:"A", text:"重要"}, {key:"B", text:"电梯"}, ..., {key:"G", text:"刚才"}].
 6. Câu hỏi TỰ LUẬN THỰC SỰ (sắp xếp từ thành câu, dịch Việt-Trung, viết đoạn văn, giải toán tự luận, trả lời ngắn không có danh sách lựa chọn):
-   -> isObjective: false, giữ nguyên questionFormat ("Tự luận" hoặc "Trả lời ngắn"), stem: "", choices: [].
+   -> isObjective: false, giữ nguyên questionFormat ("Tự luận" hoặc "Trả lời ngắn"), choiceDisplay: "buttons", stem: "", choices: [].
+
+QUY TẮC CHỌN "choiceDisplay":
+- "dropdown_prefix": DÙNG CHO (a) câu hỏi chùm chọn đáp án từ một danh sách phương án cho trước dùng chung cho nhiều câu hỏi (ghép hình A–E, ngân hàng từ A–G, nối tiêu đề/nhân vật...), VÀ (b) câu hỏi Đúng/Sai đơn lẻ (Đ/S).
+- "dropdown_statements": DÙNG CHO câu hỏi Đúng/Sai nhiều ý a), b), c), d) (mỗi ý cần chọn Đúng hoặc Sai qua dropdown).
+- "buttons": DÙNG CHO câu hỏi trắc nghiệm riêng lẻ có các phương án riêng A/B/C/(D).
 
 QUY TẮC BẢO TOÀN BẮT BUỘC:
 - Giữ nguyên chính xác "id" đầu vào.
@@ -1806,6 +1811,10 @@ QUY TẮC BẢO TOÀN BẮT BUỘC:
                 type: 'string',
                 enum: ['single', 'multiple'],
               },
+              choiceDisplay: {
+                type: 'string',
+                enum: ['buttons', 'dropdown_prefix', 'dropdown_statements'],
+              },
               stem: { type: 'string' },
               choices: {
                 type: 'array',
@@ -1819,7 +1828,15 @@ QUY TẮC BẢO TOÀN BẮT BUỘC:
                 },
               },
             },
-            required: ['id', 'isObjective', 'questionFormat', 'selectionMode', 'stem', 'choices'],
+            required: [
+              'id',
+              'isObjective',
+              'questionFormat',
+              'selectionMode',
+              'choiceDisplay',
+              'stem',
+              'choices',
+            ],
           },
         },
       },
@@ -1832,6 +1849,7 @@ QUY TẮC BẢO TOÀN BẮT BUỘC:
       isObjective: boolean;
       questionFormat: 'Trắc nghiệm' | 'Đúng/Sai' | 'Trả lời ngắn' | 'Tự luận';
       selectionMode: 'single' | 'multiple';
+      choiceDisplay: 'buttons' | 'dropdown_prefix' | 'dropdown_statements';
       stem: string;
       choices: Array<{ key: string; text: string }>;
     }> = [];
@@ -1884,11 +1902,43 @@ QUY TẮC BẢO TOÀN BẮT BUỘC:
         const mode: 'single' | 'multiple' =
           format === 'Đúng/Sai' || r?.selectionMode === 'multiple' ? 'multiple' : 'single';
 
+        const isBoolDS =
+          cleanedChoices.length === 2 &&
+          cleanedChoices.every((c: { key: string; text: string }) => c.key === 'Đ' || c.key === 'S');
+        const isTfStatements =
+          format === 'Đúng/Sai' &&
+          cleanedChoices.every((c: { key: string; text: string }) => /^[a-h]$/i.test(c.key));
+        const isImageMatching =
+          cleanedChoices.length >= 2 &&
+          cleanedChoices.every((c: { key: string; text: string }) =>
+            /^Hình\s+[A-Z0-9]+$/i.test(c.text.trim())
+          );
+
+        let choiceDisplay: 'buttons' | 'dropdown_prefix' | 'dropdown_statements' = 'buttons';
+        if (
+          r?.choiceDisplay === 'dropdown_prefix' ||
+          r?.choiceDisplay === 'dropdown_statements' ||
+          r?.choiceDisplay === 'buttons'
+        ) {
+          choiceDisplay = r.choiceDisplay;
+        }
+        // Enforce deterministic presentation for True/False and image matching
+        if (isObjective) {
+          if (isTfStatements) {
+            choiceDisplay = 'dropdown_statements';
+          } else if (isBoolDS || isImageMatching) {
+            choiceDisplay = 'dropdown_prefix';
+          }
+        } else {
+          choiceDisplay = 'buttons';
+        }
+
         normalizedResults.push({
           id,
           isObjective,
           questionFormat: isObjective ? format : format,
           selectionMode: mode,
+          choiceDisplay,
           stem: String(r?.stem || '').trim(),
           choices: isObjective ? cleanedChoices : [],
         });

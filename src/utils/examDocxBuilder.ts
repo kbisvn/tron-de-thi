@@ -170,6 +170,35 @@ interface ParsedChoicesForDocx {
   choices: Array<{ key: string; text: string }>;
   sep: '.' | ')' | '';
   layout: '4col' | '3col' | '2col' | '1col';
+  displayStyle?: 'buttons' | 'dropdown_prefix' | 'dropdown_statements';
+}
+
+function resolveDocxChoiceDisplay(
+  item: QuestionItem,
+  choices: Array<{ key: string; text: string }>,
+  format: QuestionMatrixData['questionFormat']
+): 'buttons' | 'dropdown_prefix' | 'dropdown_statements' {
+  if (
+    item.choiceDisplay === 'buttons' ||
+    item.choiceDisplay === 'dropdown_prefix' ||
+    item.choiceDisplay === 'dropdown_statements'
+  ) {
+    return item.choiceDisplay;
+  }
+  const isBoolDS =
+    choices.length === 2 &&
+    choices.every((c) => c.key === 'Đ' || c.key === 'S');
+  if (isBoolDS) return 'dropdown_prefix';
+  const isTF =
+    format === 'Đúng/Sai' &&
+    choices.length >= 2 &&
+    choices.every((c) => /^[a-h]$/i.test(c.key));
+  if (isTF) return 'dropdown_statements';
+  const isImageMatching =
+    choices.length >= 2 &&
+    choices.every((c) => /^Hình\s+[A-Z0-9]+$/i.test(c.text.trim()));
+  if (isImageMatching || choices.length >= 5) return 'dropdown_prefix';
+  return 'buttons';
 }
 
 function resolveChoicesForDocx(
@@ -182,7 +211,7 @@ function resolveChoicesForDocx(
       (c) => c && String(c.key || '').trim() && String(c.text || '').trim()
     );
     if (valid.length >= 2) {
-      const isTF = format === 'Đúng/Sai' && valid.every((c) => /^[a-d]$/.test(c.key));
+      const isTF = format === 'Đúng/Sai' && valid.every((c) => /^[a-h]$/i.test(c.key));
       const isBoolDS = valid.length === 2 && valid.every((c) => c.key === 'Đ' || c.key === 'S');
       const sep: '.' | ')' | '' = isTF ? ')' : isBoolDS ? '' : '.';
       const maxLen = Math.max(...valid.map((c) => c.text.length));
@@ -209,10 +238,21 @@ function resolveChoicesForDocx(
         item.cleanedQuestionText !== undefined
           ? stripLeadingLabelAndScore(item.cleanedQuestionText)
           : cleanBody;
-      return { stem, choices: valid, sep, layout };
+      return {
+        stem,
+        choices: valid,
+        sep,
+        layout,
+        displayStyle: resolveDocxChoiceDisplay(item, valid, format),
+      };
     }
   }
-  return parseChoicesForDocx(cleanBody, format);
+  const parsed = parseChoicesForDocx(cleanBody, format);
+  if (!parsed) return null;
+  return {
+    ...parsed,
+    displayStyle: resolveDocxChoiceDisplay(item, parsed.choices, format),
+  };
 }
 
 function parseChoicesForDocx(
@@ -960,7 +1000,31 @@ export async function buildExamDocxBlob(
     const referencedImgs = new Set<number>();
     const correctAnswers = Array.isArray(item.correctAnswers) ? item.correctAnswers : [];
 
+    const isDropdownPrefix = parsedChoices?.displayStyle === 'dropdown_prefix';
+    const isDropdownStatements = parsedChoices?.displayStyle === 'dropdown_statements';
+    const prefixAnswer = isDropdownPrefix && correctAnswers.length > 0 ? correctAnswers[0] : '';
+
     const prefixRuns: TextRun[] = [
+      ...(isDropdownPrefix
+        ? [
+            new TextRun({
+              text:
+                answerMarkMode !== 'none' && prefixAnswer
+                  ? `  ${prefixAnswer}  `
+                  : '______',
+              font: FONT_NAME,
+              size: 24,
+              bold: answerMarkMode !== 'none' && Boolean(prefixAnswer),
+              color:
+                answerMarkMode !== 'none' && prefixAnswer ? COLOR_RED : COLOR_BLACK,
+              underline:
+                answerMarkMode !== 'none' && prefixAnswer
+                  ? { type: UnderlineType.SINGLE, color: COLOR_RED }
+                  : undefined,
+            }),
+            new TextRun({ text: ' ', font: FONT_NAME, size: 24 }),
+          ]
+        : []),
       new TextRun({
         text: `Câu ${currentNum}. `,
         font: FONT_NAME,
@@ -1038,7 +1102,39 @@ export async function buildExamDocxBlob(
       }
     }
 
-    if (parsedChoices) {
+    if (parsedChoices && isDropdownStatements) {
+      for (const c of parsedChoices.choices) {
+        const stmtAns =
+          item.statementAnswers?.[c.key] ||
+          (correctAnswers.includes(c.key) ? 'Đ' : '');
+        const showMarked = answerMarkMode !== 'none' && Boolean(stmtAns);
+        docChildren.push(
+          new Paragraph({
+            spacing: { before: 20, after: 25 },
+            indent: { left: 160 },
+            children: [
+              new TextRun({
+                text: showMarked ? `  ${stmtAns}  ` : '______',
+                font: FONT_NAME,
+                size: 24,
+                bold: showMarked,
+                color: showMarked ? COLOR_RED : COLOR_BLACK,
+                underline: showMarked
+                  ? { type: UnderlineType.SINGLE, color: COLOR_RED }
+                  : undefined,
+              }),
+              new TextRun({
+                text: ` ${c.key}) `,
+                font: FONT_NAME,
+                size: 24,
+                bold: true,
+              }),
+              ...createStyledTextRuns(c.text, { size: 24 }),
+            ],
+          })
+        );
+      }
+    } else if (parsedChoices && !isDropdownPrefix) {
       docChildren.push(
         ...buildChoicesGrid(
           parsedChoices.choices,

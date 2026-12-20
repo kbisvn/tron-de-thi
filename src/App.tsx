@@ -462,22 +462,42 @@ export default function App() {
       prev.map((q) => {
         const hit = map.get(q.id);
         if (!hit) return q;
+        const isTfStatements =
+          q.matrix?.questionFormat === 'Đúng/Sai' &&
+          (q.choiceDisplay === 'dropdown_statements' ||
+            (Array.isArray(q.choices) &&
+              q.choices.length >= 2 &&
+              q.choices.every((c) => /^[a-h]$/i.test(String(c.key || '').trim()))));
+        let nextStatementAnswers = q.statementAnswers;
+        if (isTfStatements) {
+          const keys =
+            Array.isArray(q.choices) && q.choices.length >= 2
+              ? q.choices.map((c) => String(c.key).trim())
+              : ['a', 'b', 'c', 'd'];
+          const trueSet = new Set(hit.correctAnswers.map((k) => k.toLowerCase()));
+          nextStatementAnswers = {};
+          for (const k of keys) {
+            nextStatementAnswers[k] = trueSet.has(k.toLowerCase()) ? 'Đ' : 'S';
+          }
+        }
         return {
           ...q,
           correctAnswers: hit.correctAnswers,
           selectionMode: hit.selectionMode,
+          ...(isTfStatements ? { statementAnswers: nextStatementAnswers } : {}),
         };
       })
     );
   };
 
-  // Batch apply AI-normalized question structure (stem + choices + format + selectionMode)
+  // Batch apply AI-normalized question structure (stem + choices + format + selectionMode + choiceDisplay)
   const handleBatchUpdateNormalized = (
     updates: Array<{
       id: string;
       isObjective: boolean;
       questionFormat: 'Trắc nghiệm' | 'Đúng/Sai' | 'Trả lời ngắn' | 'Tự luận';
       selectionMode: 'single' | 'multiple';
+      choiceDisplay?: 'buttons' | 'dropdown_prefix' | 'dropdown_statements';
       stem: string;
       choices: Array<{ key: string; text: string }>;
     }>
@@ -506,12 +526,22 @@ export default function App() {
         const filteredAnswers = (q.correctAnswers || []).filter((k) =>
           allowedKeys.has(k)
         );
+        const filteredStatementAnswers: Record<string, 'Đ' | 'S'> | undefined =
+          hit.choiceDisplay === 'dropdown_statements' && q.statementAnswers
+            ? Object.fromEntries(
+                Object.entries(q.statementAnswers).filter(([k]) => allowedKeys.has(k))
+              )
+            : undefined;
         return {
           ...q,
           cleanedQuestionText: hit.stem,
           choices: hit.choices,
           selectionMode: hit.selectionMode,
+          choiceDisplay: hit.choiceDisplay,
           correctAnswers: filteredAnswers,
+          ...(hit.choiceDisplay === 'dropdown_statements'
+            ? { statementAnswers: filteredStatementAnswers }
+            : { statementAnswers: undefined }),
           questionType: 'trac_nghiem',
           matrix: {
             ...baseMatrix,

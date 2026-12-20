@@ -80,6 +80,8 @@ export interface QuestionItem {
   errorMessage?: string;
   correctAnswers?: string[]; // Ví dụ: ['A'] hoặc ['A', 'C'] cho trắc nghiệm nhiều lựa chọn / ['a', 'c'] cho Đúng/Sai
   selectionMode?: 'single' | 'multiple'; // Chế độ chọn một hoặc nhiều đáp án đúng
+  choiceDisplay?: 'buttons' | 'dropdown_prefix' | 'dropdown_statements'; // Kiểu hiển thị đáp án: nút chọn, dropdown trước câu, hoặc dropdown từng ý a/b/c/d
+  statementAnswers?: Record<string, 'Đ' | 'S'>; // Trạng thái Đúng ('Đ') / Sai ('S') rõ ràng cho từng ý a), b), c), d)
 }
 
 export interface DocumentBlock {

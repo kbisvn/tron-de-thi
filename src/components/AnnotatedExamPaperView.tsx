@@ -65,6 +65,7 @@ interface AnnotatedExamPaperViewProps {
       isObjective: boolean;
       questionFormat: QuestionMatrixData['questionFormat'];
       selectionMode: 'single' | 'multiple';
+      choiceDisplay?: 'buttons' | 'dropdown_prefix' | 'dropdown_statements';
       stem: string;
       choices: Array<{ key: string; text: string }>;
     }>
@@ -130,11 +131,48 @@ function stripLeadingLabelAndScore(raw: string): string {
   return text.trim();
 }
 
+type ChoiceDisplayStyle = 'buttons' | 'dropdown_prefix' | 'dropdown_statements';
+
 interface ParsedMcQuestion {
   stem: string;
   choices: Array<{ key: string; text: string }>;
   layout: '4col' | '3col' | '2col' | '1col';
   source?: 'normalized' | 'parsed';
+  displayStyle: ChoiceDisplayStyle;
+}
+
+function resolveChoiceDisplayStyle(
+  item: QuestionItem,
+  choices: Array<{ key: string; text: string }>,
+  format: QuestionMatrixData['questionFormat']
+): ChoiceDisplayStyle {
+  if (
+    item.choiceDisplay === 'buttons' ||
+    item.choiceDisplay === 'dropdown_prefix' ||
+    item.choiceDisplay === 'dropdown_statements'
+  ) {
+    return item.choiceDisplay;
+  }
+  const isBoolDS =
+    choices.length === 2 &&
+    choices.every((c) => {
+      const k = String(c.key || '').trim();
+      return k === 'Đ' || k === 'S';
+    });
+  if (isBoolDS) return 'dropdown_prefix';
+
+  const isTfStatements =
+    format === 'Đúng/Sai' &&
+    choices.length >= 2 &&
+    choices.every((c) => /^[a-h]$/i.test(String(c.key || '').trim()));
+  if (isTfStatements) return 'dropdown_statements';
+
+  const isImageMatching =
+    choices.length >= 2 &&
+    choices.every((c) => /^Hình\s+[A-Z0-9]+$/i.test(String(c.text || '').trim()));
+  if (isImageMatching || choices.length >= 5) return 'dropdown_prefix';
+
+  return 'buttons';
 }
 
 function maskTablesForChoiceScan(text: string): string {
@@ -280,6 +318,7 @@ function parseMultipleChoiceDisplay(text: string): ParsedMcQuestion | null {
         choices,
         layout: computeChoiceLayout(choices, false),
         source: 'parsed',
+        displayStyle: 'buttons',
       };
     }
   }
@@ -297,29 +336,45 @@ function resolveChoicesForDisplay(
       (c) => c && String(c.key || '').trim() && String(c.text || '').trim()
     );
     if (validChoices.length >= 2) {
+      const normalizedChoices = validChoices.map((c) => ({
+        key: String(c.key).trim(),
+        text: String(c.text).trim(),
+      }));
       const isTfStatements =
-        format === 'Đúng/Sai' && validChoices.every((c) => /^[a-d]$/.test(c.key));
+        format === 'Đúng/Sai' && normalizedChoices.every((c) => /^[a-h]$/i.test(c.key));
       const stem =
         item.cleanedQuestionText !== undefined
           ? stripLeadingLabelAndScore(item.cleanedQuestionText)
           : cleanBody;
       return {
         stem,
-        choices: validChoices.map((c) => ({
-          key: String(c.key).trim(),
-          text: String(c.text).trim(),
-        })),
-        layout: computeChoiceLayout(validChoices, isTfStatements),
+        choices: normalizedChoices,
+        layout: computeChoiceLayout(normalizedChoices, isTfStatements),
         source: 'normalized',
+        displayStyle: resolveChoiceDisplayStyle(item, normalizedChoices, format),
       };
     }
   }
 
   if (format === 'Trắc nghiệm') {
-    return parseMultipleChoiceDisplay(cleanBody);
+    const parsed = parseMultipleChoiceDisplay(cleanBody);
+    if (parsed) {
+      return {
+        ...parsed,
+        displayStyle: resolveChoiceDisplayStyle(item, parsed.choices, format),
+      };
+    }
+    return null;
   }
   if (format === 'Đúng/Sai') {
-    return parseTrueFalseDisplay(cleanBody);
+    const parsed = parseTrueFalseDisplay(cleanBody);
+    if (parsed) {
+      return {
+        ...parsed,
+        displayStyle: resolveChoiceDisplayStyle(item, parsed.choices, format),
+      };
+    }
+    return null;
   }
   return null;
 }
@@ -358,8 +413,71 @@ function parseTrueFalseDisplay(text: string): ParsedMcQuestion | null {
     };
   });
   if (choices.some((c) => c.text.length === 0)) return null;
-  return { stem, choices, layout: '1col' };
+  return { stem, choices, layout: '1col', displayStyle: 'dropdown_statements' };
 }
+
+interface InlineBlankDropdownProps {
+  value: string;
+  options: Array<{ value: string; label: string }>;
+  onChange: (nextValue: string) => void;
+  title?: string;
+  tone?: 'auto' | 'boolean';
+  className?: string;
+}
+
+const InlineBlankDropdown: React.FC<InlineBlankDropdownProps> = ({
+  value,
+  options,
+  onChange,
+  title = 'Nhấn để chọn đáp án đúng',
+  tone = 'auto',
+  className = '',
+}) => {
+  const isEmpty = !value;
+  const isFalse = value === 'S' && (tone === 'boolean' || options.some((o) => o.value === 'S'));
+  const borderClass = isEmpty
+    ? 'border-stone-700 hover:border-sky-600 hover:bg-sky-50/80 text-stone-500'
+    : isFalse
+    ? 'border-rose-500 bg-rose-50/80 text-rose-700'
+    : 'border-emerald-600 bg-emerald-50/80 text-emerald-800';
+
+  return (
+    <span
+      className={`relative inline-flex items-center justify-center align-baseline min-w-[3.15em] h-[1.35em] px-1 border-b-[1.5px] rounded-t-xs transition-colors cursor-pointer group/dd ${borderClass} ${className}`}
+      onClick={(e) => e.stopPropagation()}
+      title={title}
+    >
+      <span
+        className={`pointer-events-none select-none font-bold text-[0.9em] leading-none tracking-tight ${
+          isEmpty ? 'opacity-0' : 'opacity-100'
+        }`}
+      >
+        {isEmpty ? '—' : value}
+      </span>
+      <ChevronDown
+        className={`w-2.5 h-2.5 pointer-events-none shrink-0 ml-0.5 transition-opacity no-print print:hidden ${
+          isEmpty
+            ? 'opacity-0 group-hover/dd:opacity-65 text-sky-700'
+            : 'opacity-45 group-hover/dd:opacity-90'
+        }`}
+      />
+      <select
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        onClick={(e) => e.stopPropagation()}
+        aria-label={title}
+        className="absolute inset-0 w-full h-full opacity-0 cursor-pointer font-sans text-xs"
+      >
+        <option value="">— Chưa chọn —</option>
+        {options.map((opt) => (
+          <option key={opt.value} value={opt.value}>
+            {opt.label}
+          </option>
+        ))}
+      </select>
+    </span>
+  );
+};
 
 const MULTI_CHOICE_HINT_REGEX =
   /chọn\s+(?:nhiều|tất\s+cả|các)\s+(?:đáp\s+án|phương\s+án|phát\s+biểu|ý|nhận\s+định|câu)|những\s+(?:đáp\s+án|phương\s+án|phát\s+biểu|ý)\s+đúng|có\s+nhiều\s+hơn\s+một\s+đáp\s+án|chọn\s+2\s+đáp\s+án/i;
@@ -552,6 +670,42 @@ export const AnnotatedExamPaperView: React.FC<AnnotatedExamPaperViewProps> = ({
     onUpdateQuestion(item.id, { correctAnswers: next, selectionMode: mode });
   };
 
+  const handlePrefixDropdownChange = (item: QuestionItem, nextValue: string) => {
+    onUpdateQuestion(item.id, {
+      correctAnswers: nextValue ? [nextValue] : [],
+      selectionMode: 'single',
+    });
+  };
+
+  const handleStatementAnswerChange = (
+    item: QuestionItem,
+    statementKey: string,
+    allKeys: string[],
+    nextValue: string
+  ) => {
+    const prevMap: Record<string, 'Đ' | 'S'> = { ...(item.statementAnswers || {}) };
+    if (nextValue === 'Đ' || nextValue === 'S') {
+      prevMap[statementKey] = nextValue;
+    } else {
+      delete prevMap[statementKey];
+    }
+    const prevCorrectSet = new Set(
+      Array.isArray(item.correctAnswers) ? item.correctAnswers : []
+    );
+    const nextCorrectAnswers = allKeys
+      .filter((k) => {
+        if (prevMap[k]) return prevMap[k] === 'Đ';
+        if (k === statementKey) return false;
+        return prevCorrectSet.has(k);
+      })
+      .sort();
+    onUpdateQuestion(item.id, {
+      statementAnswers: prevMap,
+      correctAnswers: nextCorrectAnswers,
+      selectionMode: 'multiple',
+    });
+  };
+
   // Count ALL questions with active section/cluster context for AI structure normalization
   const normalizeQuestionsPayload = useMemo(() => {
     const payload: Array<{
@@ -669,6 +823,7 @@ export const AnnotatedExamPaperView: React.FC<AnnotatedExamPaperViewProps> = ({
         isObjective: boolean;
         questionFormat: QuestionMatrixData['questionFormat'];
         selectionMode: 'single' | 'multiple';
+        choiceDisplay?: ChoiceDisplayStyle;
         stem: string;
         choices: Array<{ key: string; text: string }>;
       }> = Array.isArray(data.results) ? data.results : [];
@@ -686,6 +841,7 @@ export const AnnotatedExamPaperView: React.FC<AnnotatedExamPaperViewProps> = ({
             cleanedQuestionText: r.stem,
             choices: r.choices,
             selectionMode: r.selectionMode,
+            choiceDisplay: r.choiceDisplay,
             questionType: 'trac_nghiem',
             matrix: { ...baseM, questionFormat: r.questionFormat },
           });
@@ -1551,6 +1707,29 @@ export const AnnotatedExamPaperView: React.FC<AnnotatedExamPaperViewProps> = ({
                           parsedMc ? parsedMc.stem : cleanBody,
                           'text-stone-900 whitespace-pre-wrap',
                           <>
+                            {parsedMc?.displayStyle === 'dropdown_prefix' && (
+                              <InlineBlankDropdown
+                                value={selectedAnswers[0] || ''}
+                                options={parsedMc.choices.map((c) => ({
+                                  value: c.key,
+                                  label:
+                                    c.text && c.text !== c.key
+                                      ? `${c.key} — ${c.text}`
+                                      : c.key,
+                                }))}
+                                onChange={(val) => {
+                                  handlePrefixDropdownChange(item, val);
+                                  onSelectQuestion?.(item.id);
+                                }}
+                                tone={
+                                  parsedMc.choices.every((c) => c.key === 'Đ' || c.key === 'S')
+                                    ? 'boolean'
+                                    : 'auto'
+                                }
+                                title="Nhấn để chọn đáp án đúng từ danh sách"
+                                className="mr-1"
+                              />
+                            )}
                             <span className="font-bold text-stone-950 mr-1.5">
                               Câu {cleanNum}.
                             </span>
@@ -1649,8 +1828,46 @@ export const AnnotatedExamPaperView: React.FC<AnnotatedExamPaperViewProps> = ({
                           Boolean(parsedMc)
                         )}
 
-                        {/* Clickable Multiple-Choice (A/B/C/D) or True/False (a/b/c/d) Options */}
-                        {parsedMc && (
+                        {/* Clickable Choices: Buttons OR Statement Dropdowns (dropdown_prefix renders inline before Câu N.) */}
+                        {parsedMc && parsedMc.displayStyle === 'dropdown_statements' && (
+                          <div className="mt-1 space-y-1">
+                            {parsedMc.choices.map((c) => {
+                              const allKeys = parsedMc.choices.map((x) => x.key);
+                              const stmtVal: string =
+                                item.statementAnswers?.[c.key] ??
+                                (selectedAnswers.includes(c.key) ? 'Đ' : '');
+                              return (
+                                <div
+                                  key={c.key}
+                                  className="flex items-baseline gap-0.5 leading-relaxed text-stone-900"
+                                >
+                                  <InlineBlankDropdown
+                                    value={stmtVal}
+                                    options={[
+                                      { value: 'Đ', label: 'Đ — Đúng' },
+                                      { value: 'S', label: 'S — Sai' },
+                                    ]}
+                                    onChange={(val) => {
+                                      handleStatementAnswerChange(item, c.key, allKeys, val);
+                                      onSelectQuestion?.(item.id);
+                                    }}
+                                    tone="boolean"
+                                    title={`Chọn Đúng / Sai cho ý ${c.key})`}
+                                    className="mr-0.5 shrink-0"
+                                  />
+                                  <span className="font-bold text-stone-950 mr-1 shrink-0">
+                                    {c.key})
+                                  </span>
+                                  <span className="min-w-0 flex-1">
+                                    <MathText text={c.text} />
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {parsedMc && parsedMc.displayStyle === 'buttons' && (
                           <div
                             className={`mt-1.5 pl-1 grid gap-x-2 gap-y-1 ${
                               parsedMc.layout === '4col'
@@ -1748,36 +1965,69 @@ export const AnnotatedExamPaperView: React.FC<AnnotatedExamPaperViewProps> = ({
                                 <button
                                   type="button"
                                   onClick={() => {
-                                    const nextMode: 'single' | 'multiple' =
-                                      selectionMode === 'single' ? 'multiple' : 'single';
-                                    const nextAnswers =
-                                      nextMode === 'single'
-                                        ? selectedAnswers.slice(0, 1)
-                                        : selectedAnswers;
-                                    onUpdateQuestion(item.id, {
-                                      selectionMode: nextMode,
-                                      correctAnswers: nextAnswers,
-                                    });
+                                    const order: ChoiceDisplayStyle[] = [
+                                      'buttons',
+                                      'dropdown_prefix',
+                                      'dropdown_statements',
+                                    ];
+                                    const curIdx = order.indexOf(parsedMc.displayStyle);
+                                    const nextStyle = order[(curIdx + 1) % order.length];
+                                    onUpdateQuestion(item.id, { choiceDisplay: nextStyle });
                                   }}
-                                  className={`px-1.5 py-0.5 rounded border font-semibold cursor-pointer transition-colors ${
-                                    selectionMode === 'multiple'
-                                      ? 'bg-emerald-600 text-white border-emerald-600'
-                                      : 'bg-white text-emerald-800 border-emerald-300 hover:bg-emerald-50'
-                                  }`}
-                                  title="Chuyển giữa chế độ chọn 1 đáp án và chọn nhiều đáp án đúng"
+                                  className="px-1.5 py-0.5 rounded border border-sky-300 bg-sky-50 text-sky-800 hover:bg-sky-100 font-semibold cursor-pointer transition-colors"
+                                  title="Đổi kiểu trình bày phương án: Nút chọn ↔ Dropdown đầu câu ↔ Dropdown từng ý"
                                 >
-                                  {selectionMode === 'multiple'
-                                    ? 'Nhiều đáp án'
-                                    : '1 đáp án'}
+                                  {parsedMc.displayStyle === 'dropdown_prefix'
+                                    ? 'Dropdown đầu câu'
+                                    : parsedMc.displayStyle === 'dropdown_statements'
+                                    ? 'Dropdown từng ý'
+                                    : 'Nút chọn'}
                                 </button>
+                                {parsedMc.displayStyle === 'buttons' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const nextMode: 'single' | 'multiple' =
+                                        selectionMode === 'single' ? 'multiple' : 'single';
+                                      const nextAnswers =
+                                        nextMode === 'single'
+                                          ? selectedAnswers.slice(0, 1)
+                                          : selectedAnswers;
+                                      onUpdateQuestion(item.id, {
+                                        selectionMode: nextMode,
+                                        correctAnswers: nextAnswers,
+                                      });
+                                    }}
+                                    className={`px-1.5 py-0.5 rounded border font-semibold cursor-pointer transition-colors ${
+                                      selectionMode === 'multiple'
+                                        ? 'bg-emerald-600 text-white border-emerald-600'
+                                        : 'bg-white text-emerald-800 border-emerald-300 hover:bg-emerald-50'
+                                    }`}
+                                    title="Chuyển giữa chế độ chọn 1 đáp án và chọn nhiều đáp án đúng"
+                                  >
+                                    {selectionMode === 'multiple'
+                                      ? 'Nhiều đáp án'
+                                      : '1 đáp án'}
+                                  </button>
+                                )}
                               </>
                             )}
 
-                            {selectedAnswers.length > 0 && (
+                            {parsedMc?.displayStyle === 'dropdown_statements' &&
+                            item.statementAnswers &&
+                            Object.keys(item.statementAnswers).length > 0 ? (
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-200 font-bold">
+                                ĐA:{' '}
+                                {parsedMc.choices
+                                  .filter((c) => item.statementAnswers?.[c.key])
+                                  .map((c) => `${c.key}-${item.statementAnswers?.[c.key]}`)
+                                  .join(', ')}
+                              </span>
+                            ) : selectedAnswers.length > 0 ? (
                               <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-200 font-bold">
                                 ĐA: {selectedAnswers.join(', ')}
                               </span>
-                            )}
+                            ) : null}
 
                             {parsedMc?.source === 'normalized' && (
                               <button
@@ -1786,6 +2036,8 @@ export const AnnotatedExamPaperView: React.FC<AnnotatedExamPaperViewProps> = ({
                                   onUpdateQuestion(item.id, {
                                     cleanedQuestionText: undefined,
                                     choices: undefined,
+                                    choiceDisplay: undefined,
+                                    statementAnswers: undefined,
                                     correctAnswers: [],
                                   })
                                 }
