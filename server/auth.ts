@@ -95,7 +95,7 @@ export function setupAuth(app: Express): void {
       ? crypto.createHmac("sha256", clientSecret).update("kbis-exam/session/v1").digest("hex")
       : crypto.randomBytes(32).toString("hex");
   }
-  if (production && !/^https?:\/\//.test(appUrl)) throw new Error("Thiếu APP_URL, ví dụ https://exam.kbis.edu.vn");
+  if (production && !/^https?:\/\//.test(appUrl)) throw new Error("Thiếu APP_URL, ví dụ https://quiz.kbis.edu.vn");
 
   const secure = appUrl.startsWith("https://");
   const redirectUri = `${appUrl}/auth/google/callback`;
