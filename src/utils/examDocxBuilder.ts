@@ -14,6 +14,10 @@ import {
   HeightRule,
   ShadingType,
   VerticalAlign,
+  ParagraphChild,
+  ImportedXmlComponent,
+  Tab,
+  TabStopType,
 } from 'docx';
 import JSZip from 'jszip';
 import { saveAs } from 'file-saver';
@@ -21,6 +25,8 @@ import { ExamHeaderConfig, ImageSetting, QuestionItem, QuestionMatrixData } from
 import { deriveQuestionMatrix } from './matrixHelper';
 import { normalizeVietnameseText } from './vietnameseNormalizer';
 import { AnswerMarkMode, ShuffledExamVariant } from './examShuffler';
+import { isLikelyFormulaImage } from './formulaImageClassifier';
+import { latexToDocxMath, MATH_TOKEN, stripMathDelimiters } from './math/latexToOmml';
 
 const FONT_NAME = 'Times New Roman';
 const COLOR_BLACK = '000000';
@@ -66,7 +72,10 @@ interface ParsedContentSegment {
  * Split question/cluster text into sequential text, table (\begin{tabular} / <table>),
  * and image ([img:X] / [image:X]) segments.
  */
-function splitRichSegments(raw: string): ParsedContentSegment[] {
+function splitRichSegments(
+  raw: string,
+  imageSettings?: Record<number, ImageSetting>
+): ParsedContentSegment[] {
   if (!raw) return [];
   const pattern =
     /(\\begin\{tabular\}[\s\S]*?\\end\{tabular\}|<table[\s\S]*?<\/table>|\[(?:img|image):(\d+)\])/gi;
@@ -77,6 +86,8 @@ function splitRichSegments(raw: string): ParsedContentSegment[] {
   let m: RegExpExecArray | null;
 
   while ((m = pattern.exec(raw)) !== null) {
+    // Ảnh công thức ở lại trong dòng chữ, buildInlineRuns sẽ xử lý
+    if (m[2] !== undefined && imageSettings?.[Number(m[2])]?.isIllustration === false) continue;
     if (m.index > lastIndex) {
       const textChunk = raw.slice(lastIndex, m.index);
       if (textChunk.trim()) {
@@ -111,6 +122,18 @@ function splitRichSegments(raw: string): ParsedContentSegment[] {
   return segments;
 }
 
+/** Tách chuỗi bằng split() nhưng không cắt ngang công thức $...$ */
+function maskMath(text: string, split: (masked: string) => string[]): string[] {
+  const math: string[] = [];
+  const masked = text.replace(MATH_TOKEN, (m) => `\uE000${math.push(m) - 1}\uE001`);
+  return split(masked).map((part) => part.replace(/\uE000(\d+)\uE001/g, (_, i) => math[Number(i)]));
+}
+
+/** Độ dài nhìn thấy của phương án (LaTeX dài hơn nhiều so với công thức khi in) */
+function visibleLength(text: string): number {
+  return latexToReadableUnicode(text).length;
+}
+
 function parseTableRows(tableCode: string): string[][] {
   const trimmed = tableCode.trim();
   let rawRows: string[] = [];
@@ -119,8 +142,7 @@ function parseTableRows(tableCode: string): string[][] {
     const inner = trimmed
       .replace(/^[\s\S]*?\\begin\{tabular\}(?:\[[^\]]*?\])?\{[^}]*?\}/i, '')
       .replace(/\\end\{tabular\}[\s\S]*?$/i, '');
-    rawRows = inner
-      .split(/\\\\/)
+    rawRows = maskMath(inner, (masked) => masked.split(/\\\\/))
       .map((r) => r.replace(/\\hline/g, '').trim())
       .filter((r) => r.length > 0);
   } else if (/<table/i.test(trimmed)) {
@@ -136,7 +158,7 @@ function parseTableRows(tableCode: string): string[][] {
   }
 
   return rawRows.map((rowStr) =>
-    rowStr.split(/(?<!\\)&/).map((c) => c.trim().replace(/\\&/g, '&'))
+    maskMath(rowStr, (masked) => masked.split(/(?<!\\)&/)).map((c) => c.trim().replace(/\\&/g, '&'))
   );
 }
 
@@ -214,7 +236,7 @@ function resolveChoicesForDocx(
       const isTF = format === 'Đúng/Sai' && valid.every((c) => /^[a-h]$/i.test(c.key));
       const isBoolDS = valid.length === 2 && valid.every((c) => c.key === 'Đ' || c.key === 'S');
       const sep: '.' | ')' | '' = isTF ? ')' : isBoolDS ? '' : '.';
-      const maxLen = Math.max(...valid.map((c) => c.text.length));
+      const maxLen = Math.max(...valid.map((c) => visibleLength(c.text)));
       const layout: '4col' | '3col' | '2col' | '1col' = isTF
         ? '1col'
         : valid.length === 2
@@ -297,7 +319,7 @@ function parseChoicesForDocx(
 
   if (choices.some((c) => !c.text)) return null;
 
-  const maxLen = Math.max(...choices.map((c) => c.text.length));
+  const maxLen = Math.max(...choices.map((c) => visibleLength(c.text)));
   const layout: '4col' | '3col' | '2col' | '1col' = isTF
     ? '1col'
     : maxLen <= 18
@@ -377,6 +399,74 @@ async function prepareImageForDocx(
     img.onerror = () => resolve(null);
     img.src = src;
   });
+}
+
+/**
+ * Công thức chỉ còn ở dạng ảnh (không đọc được ra LaTeX) -> đặt cùng dòng với chữ và hạ xuống
+ * để giữa ảnh ngang với giữa dòng chữ, thay vì nằm trên đường chân chữ và đội dòng lên.
+ */
+async function buildInlineFormulaImage(
+  src: string,
+  setting: ImageSetting | undefined,
+  size: number
+): Promise<ImageRun | null> {
+  if (setting?.isIllustration !== false) return null;
+  const natural = await prepareImageForDocx(src, 260);
+  if (!natural) return null;
+  const { width: natW, height: natH } = await measureImageSize(src);
+  if (!natW || !isLikelyFormulaImage(natW, natH, src)) return null;
+  // Ảnh WMF/EMF được dựng gấp đôi kích thước thật (xem convertSvgToPngDataUrl)
+  const scale = Math.min(0.5, 480 / natW);
+  const width = Math.max(8, Math.round(natW * scale));
+  const height = Math.max(8, Math.round(natH * scale));
+  const run = new ImageRun({
+    data: natural.data,
+    transformation: { width, height },
+    type: natural.type,
+  });
+  const heightPt = height * 0.75;
+  const middleOfText = (size / 2) * 0.3;
+  const lowerHalfPt = Math.round((heightPt / 2 - middleOfText) * 2);
+  if (lowerHalfPt > 0) {
+    // w:position tính bằng nửa point; thư viện docx chỉ ghi dạng "-14pt" mà Word cũ không đọc
+    const props = ImportedXmlComponent.fromXmlString(
+      `<w:rPr><w:position w:val="-${lowerHalfPt}"/></w:rPr>`
+    ) as unknown as { root: unknown[] };
+    (run as unknown as { root: unknown[] }).root.unshift(props.root[0]);
+  }
+  return run;
+}
+
+function measureImageSize(src: string): Promise<{ width: number; height: number }> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => resolve({ width: img.naturalWidth, height: img.naturalHeight });
+    img.onerror = () => resolve({ width: 0, height: 0 });
+    img.src = src;
+  });
+}
+
+/** Chữ + công thức + ảnh công thức của một đoạn; ảnh minh họa để nơi gọi tự đặt riêng. */
+async function buildInlineRuns(
+  text: string,
+  item: QuestionItem,
+  style: Parameters<typeof createStyledTextRuns>[1]
+): Promise<ParagraphChild[]> {
+  const runs: ParagraphChild[] = [];
+  for (const part of text.split(/(\[(?:img|image):\d+\])/gi)) {
+    if (!part) continue;
+    const idx = part.match(/^\[(?:img|image):(\d+)\]$/i)?.[1];
+    if (idx === undefined) {
+      runs.push(...createStyledTextRuns(part, style));
+      continue;
+    }
+    const src = item.images?.[Number(idx)];
+    const img = src
+      ? await buildInlineFormulaImage(src, item.imageSettings?.[Number(idx)], style?.size || 24)
+      : null;
+    if (img) runs.push(img);
+  }
+  return runs;
 }
 
 function getAlignmentFromSetting(align?: ImageSetting['align']) {
@@ -467,7 +557,7 @@ function createStyledTextRuns(
     underline?: boolean;
     highlightBg?: string;
   } = {}
-): TextRun[] {
+): ParagraphChild[] {
   const {
     bold = false,
     italics = false,
@@ -477,25 +567,42 @@ function createStyledTextRuns(
     highlightBg,
   } = options;
 
-  const lines = latexToReadableUnicode(normalizeVietnameseText(text)).split(/\r?\n/);
-  const runs: TextRun[] = [];
-  lines.forEach((line, idx) => {
-    runs.push(
-      new TextRun({
-        text: line,
-        font: FONT_NAME,
-        size,
-        bold,
-        italics,
-        color,
-        underline: underline ? { type: UnderlineType.SINGLE, color } : undefined,
-        shading: highlightBg
-          ? { type: ShadingType.CLEAR, color: 'auto', fill: highlightBg }
-          : undefined,
-        break: idx > 0 ? 1 : undefined,
-      })
-    );
-  });
+  const runs: ParagraphChild[] = [];
+  let pendingBreak = false;
+  const pushText = (value: string) => {
+    value.split(/\r?\n/).forEach((line, idx) => {
+      const needBreak = idx > 0 || pendingBreak;
+      if (!line && !needBreak && value) return;
+      pendingBreak = false;
+      runs.push(
+        new TextRun({
+          text: line,
+          font: FONT_NAME,
+          size,
+          bold,
+          italics,
+          color,
+          underline: underline ? { type: UnderlineType.SINGLE, color } : undefined,
+          shading: highlightBg
+            ? { type: ShadingType.CLEAR, color: 'auto', fill: highlightBg }
+            : undefined,
+          break: needBreak ? 1 : undefined,
+        })
+      );
+    });
+  };
+
+  // Công thức được ghi thành công thức gốc của Word (OMML) nằm cùng dòng với chữ
+  for (const part of normalizeVietnameseText(text).split(MATH_TOKEN)) {
+    if (!part) continue;
+    const latex = stripMathDelimiters(part);
+    const math = latex
+      ? latexToDocxMath(latex, { size, bold, color, underline, shadingFill: highlightBg })
+      : null;
+    if (math) runs.push(math);
+    else pushText(latex ? convertLatexExprToReadable(latex) : part);
+  }
+  if (runs.length === 0) pushText('');
   return runs;
 }
 
@@ -505,7 +612,7 @@ function buildChoiceTextRuns(
   text: string,
   isCorrect: boolean,
   markMode: AnswerMarkMode
-): TextRun[] {
+): ParagraphChild[] {
   const activeMark = isCorrect && markMode !== 'none';
   const useRed = activeMark && (markMode === 'red' || markMode === 'red_underline');
   const useUnderline = activeMark && (markMode === 'underline' || markMode === 'red_underline');
@@ -881,6 +988,30 @@ function buildChoicesGrid(
 
   const colCount = layout === '4col' ? 4 : layout === '3col' ? 3 : 2;
   const colW = Math.floor(9360 / colCount);
+
+  // Phương án ngắn: đặt cả hàng trong một đoạn văn bằng tab để A, B, C, D luôn chung một đường chân chữ,
+  // kể cả khi A là phân số còn B là số thường. Ước lượng ~6,3pt mỗi ký tự cỡ 12.
+  const fitsColumn = choices.every((c) => (visibleLength(c.text) + 3) * 6.3 < colW / 20 - 6);
+  if (fitsColumn) {
+    const paragraphs: Paragraph[] = [];
+    for (let i = 0; i < choices.length; i += colCount) {
+      paragraphs.push(
+        new Paragraph({
+          spacing: { before: 20, after: 30 },
+          indent: { left: 60 },
+          tabStops: Array.from({ length: colCount - 1 }, (_, k) => ({
+            type: TabStopType.LEFT,
+            position: 60 + colW * (k + 1),
+          })),
+          children: choices.slice(i, i + colCount).flatMap((c, k) => [
+            ...(k > 0 ? [new TextRun({ children: [new Tab()], font: FONT_NAME, size: 24 })] : []),
+            ...buildChoiceTextRuns(c.key, sep, c.text, correctAnswers.includes(c.key), markMode),
+          ]),
+        })
+      );
+    }
+    return paragraphs;
+  }
   const rows: TableRow[] = [];
 
   for (let i = 0; i < choices.length; i += colCount) {
@@ -891,6 +1022,7 @@ function buildChoicesGrid(
           width: { size: colW, type: WidthType.DXA },
           borders: ALL_NO_BORDERS,
           margins: { top: 20, bottom: 20, left: 60, right: 60 },
+          verticalAlign: VerticalAlign.CENTER,
           children: [
             new Paragraph({
               spacing: { before: 0, after: 0 },
@@ -954,14 +1086,14 @@ export async function buildExamDocxBlob(
     }
 
     if (item.isQuestionCluster) {
-      const segments = splitRichSegments(item.rawText || '');
+      const segments = splitRichSegments(item.rawText || '', item.imageSettings);
       const referencedImgs = new Set<number>();
       for (const seg of segments) {
         if (seg.type === 'text') {
           docChildren.push(
             new Paragraph({
               spacing: { before: 60, after: 40 },
-              children: createStyledTextRuns(seg.content, { italics: true, size: 23 }),
+              children: await buildInlineRuns(seg.content.trim(), item, { italics: true, size: 23 }),
             })
           );
         } else if (seg.type === 'table') {
@@ -978,7 +1110,7 @@ export async function buildExamDocxBlob(
       }
       if (item.images) {
         for (let i = 0; i < item.images.length; i++) {
-          if (!referencedImgs.has(i) && item.images[i]) {
+          if (!referencedImgs.has(i) && item.images[i] && item.imageSettings?.[i]?.isIllustration !== false) {
             const imgs = await buildImageParagraphs(item.images[i], item.imageSettings?.[i]);
             docChildren.push(...imgs);
           }
@@ -996,7 +1128,7 @@ export async function buildExamDocxBlob(
     const cleanBody = stripLeadingLabelAndScore(item.rawText);
     const parsedChoices = resolveChoicesForDocx(item, cleanBody, matrix.questionFormat);
     const stemRaw = parsedChoices ? parsedChoices.stem : cleanBody;
-    const segments = splitRichSegments(stemRaw);
+    const segments = splitRichSegments(stemRaw, item.imageSettings);
     const referencedImgs = new Set<number>();
     const correctAnswers = Array.isArray(item.correctAnswers) ? item.correctAnswers : [];
 
@@ -1004,7 +1136,7 @@ export async function buildExamDocxBlob(
     const isDropdownStatements = parsedChoices?.displayStyle === 'dropdown_statements';
     const prefixAnswer = isDropdownPrefix && correctAnswers.length > 0 ? correctAnswers[0] : '';
 
-    const prefixRuns: TextRun[] = [
+    const prefixRuns: ParagraphChild[] = [
       ...(isDropdownPrefix
         ? [
             new TextRun({
@@ -1047,7 +1179,7 @@ export async function buildExamDocxBlob(
             spacing: { before: prefixConsumed ? 20 : 100, after: 40 },
             children: [
               ...(prefixConsumed ? [] : prefixRuns),
-              ...createStyledTextRuns(seg.content, { size: 24 }),
+              ...(await buildInlineRuns(seg.content.trim(), item, { size: 24 })),
             ],
           })
         );
@@ -1095,7 +1227,7 @@ export async function buildExamDocxBlob(
     // Unreferenced images fallback
     if (item.images) {
       for (let i = 0; i < item.images.length; i++) {
-        if (!referencedImgs.has(i) && item.images[i]) {
+        if (!referencedImgs.has(i) && item.images[i] && item.imageSettings?.[i]?.isIllustration !== false) {
           const imgs = await buildImageParagraphs(item.images[i], item.imageSettings?.[i]);
           docChildren.push(...imgs);
         }

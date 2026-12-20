@@ -4,6 +4,7 @@ import {
   Paragraph,
   TextRun,
   ImageRun,
+  ParagraphChild,
   Table,
   TableRow,
   TableCell,
@@ -16,6 +17,7 @@ import { saveAs } from 'file-saver';
 import { ExamHeaderConfig, QuestionItem, ImageSetting } from '../types';
 import { normalizeVietnameseText } from './vietnameseNormalizer';
 import { stripQuestionPrefix } from './docxParser';
+import { latexToDocxMath, stripMathDelimiters } from './math/latexToOmml';
 import { extractLatexFromMathType } from '../App';
 import { calculateMatrixStatistics, deriveQuestionMatrix } from './matrixHelper';
 import { determineChoiceLayout } from '../components/LatexRenderedExam';
@@ -222,6 +224,15 @@ function cleanNonMathLatex(text: string): string {
     .replace(/\\bfseries/g, '');
 }
 
+/** $...$ -> công thức gốc của Word; LaTeX sai cú pháp thì giữ nguyên chữ để người dùng thấy và sửa */
+function mathRun(token: string, size: number): ParagraphChild {
+  const latex = stripMathDelimiters(token);
+  return (
+    (latex && latexToDocxMath(latex, { size })) ||
+    new TextRun({ text: token, font: 'Times New Roman', size, italics: false })
+  );
+}
+
 /**
  * Parse text into formatted runs with full support for:
  * 1. Bold, Italic, Underline
@@ -235,11 +246,11 @@ async function parseFormattedRunsWithImages(
   images: string[] = [],
   imageSettings: Record<number, ImageSetting> = {},
   forceItalics: boolean = false
-): Promise<(TextRun | ImageRun)[]> {
+): Promise<ParagraphChild[]> {
   if (!text) return [new TextRun({ text: '', size: fontSize, font: 'Times New Roman' })];
 
   const processed = distributeMultilineFormatting(text);
-  const runs: (TextRun | ImageRun)[] = [];
+  const runs: ParagraphChild[] = [];
 
   // Tokenize by math formulas ($...$, $$...$$), inline images ([img:0], <img...>), and formatting tags
   const tokenRegex =
@@ -256,14 +267,7 @@ async function parseFormattedRunsWithImages(
       (part.startsWith('\\(') && part.endsWith('\\)')) ||
       (part.startsWith('\\[') && part.endsWith('\\]'))
     ) {
-      runs.push(
-        new TextRun({
-          text: part,
-          font: 'Times New Roman',
-          size: fontSize,
-          italics: false,
-        })
-      );
+      runs.push(mathRun(part, fontSize));
       continue;
     }
 
@@ -281,12 +285,7 @@ async function parseFormattedRunsWithImages(
           const extractedLatex = extractLatexFromMathType(imgSrc);
           if (extractedLatex) {
             runs.push(
-              new TextRun({
-                text: extractedLatex.startsWith('$') ? extractedLatex : `$${extractedLatex}$`,
-                font: 'Times New Roman',
-                size: fontSize,
-                italics: false,
-              })
+              mathRun(extractedLatex.startsWith('$') ? extractedLatex : `$${extractedLatex}$`, fontSize)
             );
             continue;
           }
@@ -464,11 +463,11 @@ function parseFormattedRuns(
   text: string,
   fontSize: number,
   forceItalics: boolean = false
-): TextRun[] {
+): ParagraphChild[] {
   if (!text) return [new TextRun({ text: '', size: fontSize, font: 'Times New Roman' })];
 
   const processed = distributeMultilineFormatting(text);
-  const runs: TextRun[] = [];
+  const runs: ParagraphChild[] = [];
 
   const tokenRegex =
     /(\$\$[\s\S]*?\$\$|\$[^\$\n]+?\$|\\[\(][\s\S]*?\\[\)]|\\[\[][\s\S]*?\\[\]]|\\textbf\{[^{}]+\}|\\textit\{[^{}]+\}|\\underline\{[^{}]+\}|\\emph\{[^{}]+\}|\*\*[^*]+\*\*|\*[^*]+\*|<b>[\s\S]*?<\/b>|<strong>[\s\S]*?<\/strong>|<i>[\s\S]*?<\/i>|<em>[\s\S]*?<\/em>|<u>[\s\S]*?<\/u>)/g;
@@ -483,14 +482,7 @@ function parseFormattedRuns(
       (part.startsWith('\\(') && part.endsWith('\\)')) ||
       (part.startsWith('\\[') && part.endsWith('\\]'))
     ) {
-      runs.push(
-        new TextRun({
-          text: part,
-          font: 'Times New Roman',
-          size: fontSize,
-          italics: false,
-        })
-      );
+      runs.push(mathRun(part, fontSize));
       continue;
     }
 
@@ -1108,7 +1100,7 @@ export async function exportExamToDocx(
         if (block.type === 'table' && block.tableData && block.tableData.length > 0) {
           if (isFirst) {
             isFirst = false;
-            const qHeaderRuns: (TextRun | ImageRun)[] = [
+            const qHeaderRuns: ParagraphChild[] = [
               new TextRun({
                 text: `${formattedQNum} `,
                 bold: true,
@@ -1148,7 +1140,7 @@ export async function exportExamToDocx(
 
         if (isFirst) {
           isFirst = false;
-          const firstRuns: (TextRun | ImageRun)[] = [
+          const firstRuns: ParagraphChild[] = [
             new TextRun({
               text: `${formattedQNum} `,
               bold: true,
@@ -1785,13 +1777,7 @@ export async function exportMatrixToDocx(
               new Paragraph({
                 alignment: AlignmentType.LEFT,
                 spacing: { before: 20, after: 20, line: 220 },
-                children: [
-                  new TextRun({
-                    text: matrix.topic || '—',
-                    size: 19,
-                    font: 'Times New Roman',
-                  }),
-                ],
+                children: parseFormattedRuns(matrix.topic || '—', 19),
               }),
             ],
           }),
@@ -1803,13 +1789,7 @@ export async function exportMatrixToDocx(
               new Paragraph({
                 alignment: AlignmentType.LEFT,
                 spacing: { before: 20, after: 20, line: 220 },
-                children: [
-                  new TextRun({
-                    text: matrix.itemTypeDescription || '—',
-                    size: 19,
-                    font: 'Times New Roman',
-                  }),
-                ],
+                children: parseFormattedRuns(matrix.itemTypeDescription || '—', 19),
               }),
             ],
           }),
@@ -1821,13 +1801,7 @@ export async function exportMatrixToDocx(
               new Paragraph({
                 alignment: AlignmentType.LEFT,
                 spacing: { before: 20, after: 20, line: 220 },
-                children: [
-                  new TextRun({
-                    text: matrix.assessmentObjective || '—',
-                    size: 19,
-                    font: 'Times New Roman',
-                  }),
-                ],
+                children: parseFormattedRuns(matrix.assessmentObjective || '—', 19),
               }),
             ],
           }),

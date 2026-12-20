@@ -9,6 +9,7 @@ import ImportExamModal, {
   ScorePredictionResult,
 } from './components/ImportExamModal';
 import ShuffleExamModal from './components/ShuffleExamModal';
+import UserMenu from './components/UserMenu';
 import { exportMatrixToDocx } from './utils/docxExporter';
 import {
   FileSpreadsheet,
@@ -669,6 +670,7 @@ export default function App() {
             </span>
             <span className="sm:hidden">Word</span>
           </button>
+          <UserMenu />
         </div>
       </header>
 

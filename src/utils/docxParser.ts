@@ -3,6 +3,10 @@ import JSZip from 'jszip';
 import { renderToSvg } from 'wmf-emf-renderer';
 import { QuestionItem, ExamHeaderConfig, DocumentBlock } from '../types';
 import { normalizeVietnameseText } from './vietnameseNormalizer';
+import { ommlToLatex } from './math/ommlToLatex';
+import { EQUATION_PROGID, readMathTypeObjects } from './math/mathtype';
+import { Piece, piecesToText } from './math/scriptRuns';
+import { symbolFontChar } from './math/symbols';
 
 export interface ParseDocxResult {
   fullText: string;
@@ -242,9 +246,14 @@ export async function parseDocxFile(file: File): Promise<ParseDocxResult> {
   // 1. Extract all media files from word/media/
   const mediaImagesMap: Record<string, string> = {};
   let zip: JSZip | null = null;
+  let equations: EmbeddedEquations = { latexByRid: {}, previewFiles: new Set() };
+  let styleVert: Record<string, 'sup' | 'sub'> = {};
 
   try {
     zip = await JSZip.loadAsync(arrayBuffer);
+    // Công thức MathType: đọc thẳng dữ liệu gốc, chỉ dùng ảnh + AI khi không đọc được
+    equations = await readEmbeddedEquations(zip);
+    styleVert = readScriptStyles((await zip.file('word/styles.xml')?.async('text')) || '');
     const mediaFiles = Object.keys(zip.files).filter(
       (path) => path.startsWith('word/media/') && !zip!.files[path].dir
     );
@@ -253,6 +262,8 @@ export async function parseDocxFile(file: File): Promise<ParseDocxResult> {
       const fileInZip = zip.files[path];
       const filename = path.replace('word/media/', '').toLowerCase();
       const ext = filename.split('.').pop()?.toLowerCase();
+      // Ảnh xem trước của công thức đã đổi được sang LaTeX thì không cần dựng lại
+      if (equations.previewFiles.has(filename)) continue;
 
       try {
         if (ext === 'wmf' || ext === 'emf') {
@@ -294,7 +305,13 @@ export async function parseDocxFile(file: File): Promise<ParseDocxResult> {
 
       if (docXml) {
         const normalizedDocXml = normalizeVietnameseText(docXml);
-        const directResult = parseDocxXmlDirectly(normalizedDocXml, relsXml || '', mediaImagesMap);
+        const directResult = parseDocxXmlDirectly(
+          normalizedDocXml,
+          relsXml || '',
+          mediaImagesMap,
+          equations.latexByRid,
+          styleVert
+        );
         if (directResult && directResult.questions.length > 0) {
           return directResult;
         }
@@ -351,6 +368,77 @@ export async function parseDocxFile(file: File): Promise<ParseDocxResult> {
   return parseRawTextToQuestions(rawText, allMediaImages);
 }
 
+interface EmbeddedEquations {
+  /** r:id của đối tượng OLE -> LaTeX */
+  latexByRid: Record<string, string>;
+  /** tên tệp ảnh xem trước của các công thức đó */
+  previewFiles: Set<string>;
+}
+
+const xmlLocalName = (el: Element) => el.localName || el.tagName.replace(/^.*:/, '');
+
+/** Đọc thuộc tính theo tên, bỏ qua tiền tố (w:val, r:id...) */
+function xmlAttr(el: Element, name: string): string | null {
+  for (const a of Array.from(el.attributes)) {
+    if (a.name.replace(/^.*:/, '') === name) return a.value;
+  }
+  return null;
+}
+
+function parseRelationships(relsXml: string): Record<string, string> {
+  const map: Record<string, string> = {};
+  for (const m of relsXml.matchAll(/<Relationship\b[^>]*>/g)) {
+    const id = m[0].match(/\bId="([^"]+)"/)?.[1];
+    const target = m[0].match(/\bTarget="([^"]+)"/)?.[1];
+    if (id && target) map[id] = target;
+  }
+  return map;
+}
+
+async function readEmbeddedEquations(zip: JSZip): Promise<EmbeddedEquations> {
+  const result: EmbeddedEquations = { latexByRid: {}, previewFiles: new Set() };
+  try {
+    const docXml = await zip.file('word/document.xml')?.async('text');
+    const relsXml = await zip.file('word/_rels/document.xml.rels')?.async('text');
+    if (!docXml || !relsXml || !docXml.includes('OLEObject')) return result;
+    const rels = parseRelationships(relsXml);
+    const found: Array<{ rid: string; target: string; previews: string[] }> = [];
+    for (const m of docXml.matchAll(/<w:object\b[\s\S]*?<\/w:object>/g)) {
+      const ole = m[0].match(/<o:OLEObject\b[^>]*>/)?.[0] || '';
+      const progId = ole.match(/\bProgID="([^"]*)"/)?.[1] || '';
+      const rid = ole.match(/\br:id="([^"]+)"/)?.[1];
+      if (!rid || !rels[rid] || !EQUATION_PROGID.test(progId)) continue;
+      const raw = rels[rid];
+      const target = raw.startsWith('/') ? raw.slice(1) : `word/${raw}`.replace(/[^/]+\/\.\.\//g, '');
+      const previews = Array.from(m[0].matchAll(/<v:imagedata\b[^>]*\br:id="([^"]+)"/g))
+        .map((x) => (rels[x[1]] || '').replace(/^.*[\\/]/, '').toLowerCase())
+        .filter(Boolean);
+      found.push({ rid, target, previews });
+    }
+    const latexByTarget = await readMathTypeObjects(zip, found.map((f) => f.target));
+    for (const f of found) {
+      const latex = latexByTarget.get(f.target);
+      if (latex) result.latexByRid[f.rid] = latex;
+    }
+    // Hai công thức có thể chung một ảnh: chỉ bỏ ảnh khi mọi công thức dùng nó đều đã đọc được
+    for (const f of found) if (result.latexByRid[f.rid]) f.previews.forEach((p) => result.previewFiles.add(p));
+    for (const f of found) if (!result.latexByRid[f.rid]) f.previews.forEach((p) => result.previewFiles.delete(p));
+  } catch (err) {
+    console.warn('Không đọc được công thức MathType nhúng:', err);
+  }
+  return result;
+}
+
+/** Kiểu ký tự (character style) có sẵn chỉ số trên/dưới */
+function readScriptStyles(stylesXml: string): Record<string, 'sup' | 'sub'> {
+  const map: Record<string, 'sup' | 'sub'> = {};
+  for (const m of stylesXml.matchAll(/<w:style\b[^>]*w:styleId="([^"]+)"[^>]*>([\s\S]*?)<\/w:style>/g)) {
+    const va = m[2].match(/<w:vertAlign\b[^>]*w:val="(superscript|subscript)"/)?.[1];
+    if (va && /w:type="character"/.test(m[0])) map[m[1]] = va === 'superscript' ? 'sup' : 'sub';
+  }
+  return map;
+}
+
 /**
  * Direct Word XML parser for OpenXML documents.
  * Extracts paragraphs, text runs, equations, and images precisely.
@@ -358,7 +446,9 @@ export async function parseDocxFile(file: File): Promise<ParseDocxResult> {
 function parseDocxXmlDirectly(
   docXml: string,
   relsXml: string,
-  mediaImagesMap: Record<string, string>
+  mediaImagesMap: Record<string, string>,
+  latexByRid: Record<string, string> = {},
+  styleVert: Record<string, 'sup' | 'sub'> = {}
 ): ParseDocxResult | null {
   // Parse relationships to map rId -> media filename
   const relsMap: Record<string, string> = {};
@@ -382,22 +472,97 @@ function parseDocxXmlDirectly(
     return null;
   }
 
-  // Helper to find image URL from an element's relationship attributes
-  const getImageUrlFromEl = (el: Element): string | null => {
-    const xml = el.outerHTML || '';
-    const rIdMatches = Array.from(
-      xml.matchAll(/(?:r:embed|r:id|id)="([a-zA-Z0-9]+)"/gi)
-    );
-    for (const match of rIdMatches) {
-      const rId = match[1];
-      const filename = relsMap[rId];
-      if (filename) {
-        const imgUrl =
-          mediaImagesMap[filename] || mediaImagesMap[filename.replace(/\.[^.]+$/, '')];
-        if (imgUrl) return imgUrl;
+  const imageUrlByRid = (rId: string | null): string | null => {
+    const filename = rId ? relsMap[rId] : undefined;
+    if (!filename) return null;
+    return mediaImagesMap[filename] || mediaImagesMap[filename.replace(/\.[^.]+$/, '')] || null;
+  };
+
+  /**
+   * Duyệt một đoạn văn theo đúng thứ tự trong Word và trả về văn bản có:
+   * - công thức Word (OMML) và MathType -> $LaTeX$
+   * - chữ định dạng chỉ số trên/dưới    -> $LaTeX$
+   * - ảnh                               -> [img:n] (n do registerImage cấp)
+   */
+  const paragraphToText = (root: Element, registerImage: (url: string) => number): string => {
+    const pieces: Piece[] = [];
+    const visit = (el: Element, vert?: 'sup' | 'sub') => {
+      const name = xmlLocalName(el);
+      switch (name) {
+        case 'pPr':
+        case 'rPr':
+        case 'instrText':
+        case 'del':
+        case 'moveFrom':
+          return;
+        case 'oMath':
+          pieces.push({ kind: 'math', latex: ommlToLatex(el) });
+          return;
+        case 'AlternateContent': {
+          // Choice và Fallback là hai bản của cùng một nội dung, chỉ lấy một
+          const options = Array.from(el.children);
+          const choice = options.find((c) => xmlLocalName(c) === 'Choice');
+          const before = pieces.length;
+          if (choice) Array.from(choice.children).forEach((c) => visit(c, vert));
+          if (pieces.length === before) {
+            options
+              .filter((c) => xmlLocalName(c) === 'Fallback')
+              .forEach((f) => Array.from(f.children).forEach((c) => visit(c, vert)));
+          }
+          return;
+        }
+        case 'r': {
+          const rPr = Array.from(el.children).find((c) => xmlLocalName(c) === 'rPr');
+          const prop = (n: string) => {
+            const e = rPr && Array.from(rPr.children).find((c) => xmlLocalName(c) === n);
+            return e ? xmlAttr(e, 'val') : null;
+          };
+          const va = prop('vertAlign');
+          const v =
+            va === 'superscript' ? 'sup' : va === 'subscript' ? 'sub' : va ? undefined : styleVert[prop('rStyle') || ''];
+          Array.from(el.children).forEach((c) => visit(c, v));
+          return;
+        }
+        case 't':
+          pieces.push({ kind: 'text', text: el.textContent || '', vert });
+          return;
+        case 'tab':
+        case 'ptab':
+          pieces.push({ kind: 'text', text: ' ' });
+          return;
+        case 'br':
+        case 'cr':
+          pieces.push({ kind: 'text', text: xmlAttr(el, 'type') ? ' ' : '\n' });
+          return;
+        case 'noBreakHyphen':
+          pieces.push({ kind: 'text', text: '-', vert });
+          return;
+        case 'sym':
+          pieces.push({ kind: 'text', text: symbolFontChar(xmlAttr(el, 'char') || ''), vert });
+          return;
+        case 'object': {
+          const ole = Array.from(el.getElementsByTagName('*')).find((e) => xmlLocalName(e) === 'OLEObject');
+          const latex = ole ? latexByRid[xmlAttr(ole, 'id') || ''] : undefined;
+          if (latex) {
+            pieces.push({ kind: 'math', latex });
+            return;
+          }
+          break;
+        }
+        case 'blip':
+        case 'imagedata': {
+          const url = imageUrlByRid(xmlAttr(el, name === 'blip' ? 'embed' : 'id'));
+          if (url) pieces.push({ kind: 'raw', text: ` [img:${registerImage(url)}] ` });
+          return;
+        }
+        case 'p':
+          if (el !== root && pieces.length > 0) pieces.push({ kind: 'text', text: ' ' }); // đoạn trong hộp chữ
+          break;
       }
-    }
-    return null;
+      Array.from(el.children).forEach((c) => visit(c, vert));
+    };
+    visit(root);
+    return piecesToText(pieces);
   };
 
   // Helper to parse Word <w:tbl> into LaTeX tabular
@@ -427,28 +592,21 @@ function parseDocxXmlDirectly(
         const paras = pNodes.length > 0 ? pNodes : [tc];
 
         for (const p of paras) {
-          const tNodes = Array.from(p.querySelectorAll('t, w\\:t, m\\:t'));
-          for (const t of tNodes) {
-            cellPieces.push(t.textContent || '');
-          }
-          const oMathNodes = Array.from(p.getElementsByTagName('m:oMath'));
-          for (const om of oMathNodes) {
-            const omT = Array.from(om.querySelectorAll('t, w\\:t, m\\:t')).map(t => t.textContent || '').join('');
-            if (omT) cellPieces.push(`$${omT}$`);
-          }
-          const imgUrl = getImageUrlFromEl(p);
-          if (imgUrl) {
-            let imgIdx = imagesInTable.indexOf(imgUrl);
-            if (imgIdx === -1) {
-              imgIdx = imagesInTable.length;
-              imagesInTable.push(imgUrl);
-              assignedImages.add(imgUrl);
-            }
-            cellPieces.push(` [img:${imgIdx}] `);
-          }
+          cellPieces.push(
+            paragraphToText(p, (url) => {
+              let idx = imagesInTable.indexOf(url);
+              if (idx === -1) {
+                idx = imagesInTable.length;
+                imagesInTable.push(url);
+                assignedImages.add(url);
+              }
+              return idx;
+            })
+          );
         }
         let cellText = normalizeVietnameseText(cellPieces.join(' ').replace(/\s+/g, ' ')).trim();
-        cellText = cellText.replace(/&/g, '\\&');
+        // Trong ô bảng, \\\\ và & là dấu ngắt hàng/cột của bảng nên công thức nhiều dòng dùng \\cr
+        cellText = cellText.replace(/\\\\/g, '\\cr ').replace(/(?<!\\)&/g, '\\&');
         rowCells.push(cellText);
       }
       parsedRows.push(rowCells);
@@ -523,53 +681,18 @@ function parseDocxXmlDirectly(
 
     // Paragraph element <w:p>
     const p = el;
-    const textPieces: string[] = [];
     const imagesInPara: string[] = [];
-
-    // Traverse children of <w:p> in document order to keep exact inline flow
-    const pChildren = Array.from(p.children);
-    if (pChildren.length > 0) {
-      for (const child of pChildren) {
-        const tagName = child.localName || child.tagName.replace(/^.*:/, '');
-
-        // Math equation container <m:oMath>
-        if (tagName === 'oMath') {
-          const mathTexts = Array.from(child.querySelectorAll('t, w\\:t, m\\:t')).map(
-            (t) => t.textContent || ''
-          );
-          if (mathTexts.length > 0) {
-            textPieces.push(mathTexts.join(''));
-          }
-          continue;
+    const text = normalizeVietnameseText(
+      paragraphToText(p, (url) => {
+        let idx = imagesInPara.indexOf(url);
+        if (idx === -1) {
+          idx = imagesInPara.length;
+          imagesInPara.push(url);
+          assignedImageUrls.add(url);
         }
-
-        // Check if this run/child contains an embedded MathType / image
-        const imgUrl = getImageUrlFromEl(child);
-        if (imgUrl) {
-          let imgIdx = imagesInPara.indexOf(imgUrl);
-          if (imgIdx === -1) {
-            imgIdx = imagesInPara.length;
-            imagesInPara.push(imgUrl);
-            assignedImageUrls.add(imgUrl);
-          }
-          textPieces.push(` [img:${imgIdx}] `);
-        }
-
-        // Extract regular text inside this run/child
-        const tNodes = Array.from(child.querySelectorAll('t, w\\:t, m\\:t'));
-        for (const t of tNodes) {
-          textPieces.push(t.textContent || '');
-        }
-      }
-    } else {
-      // Fallback if no children
-      const tNodes = Array.from(p.querySelectorAll('t, w\\:t, m\\:t'));
-      for (const t of tNodes) {
-        textPieces.push(t.textContent || '');
-      }
-    }
-
-    let text = normalizeVietnameseText(textPieces.join(''));
+        return idx;
+      })
+    );
 
     // Skip empty paragraphs that have neither text nor images
     if (!text && imagesInPara.length === 0) {

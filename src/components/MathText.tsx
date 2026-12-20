@@ -7,6 +7,8 @@ interface MathTextProps {
   className?: string;
 }
 
+const MACROS = { '\\prescript': '{}^{#1}_{#2}{#3}' };
+
 const MATH_SPLIT_REGEX = /(\$\$[\s\S]*?\$\$|\$[^\$\n]+?\$)/g;
 
 /**
@@ -32,6 +34,7 @@ export const MathText: React.FC<MathTextProps> = ({ text, className = '' }) => {
             displayMode: true,
             throwOnError: false,
             output: 'html',
+            macros: { ...MACROS },
           });
           return (
             <span
@@ -53,6 +56,7 @@ export const MathText: React.FC<MathTextProps> = ({ text, className = '' }) => {
             displayMode: false,
             throwOnError: false,
             output: 'html',
+            macros: { ...MACROS },
           });
           return (
             <span

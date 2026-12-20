@@ -17,6 +17,7 @@ import {
 import { ExamHeaderConfig, QuestionItem, QuestionMatrixData } from '../types';
 import { parseDocxFile } from '../utils/docxParser';
 import { normalizeVietnameseText } from '../utils/vietnameseNormalizer';
+import { convertUnicodeScripts, htmlScriptsToText } from '../utils/math/scriptRuns';
 import {
   classifyExamImages,
   ensureRasterPngForOcr,
@@ -169,7 +170,7 @@ export const ImportExamModal: React.FC<ImportExamModalProps> = ({
     globalImages: string[];
   }> => {
     if (inputMode === 'paste') {
-      const cleaned = normalizeVietnameseText(pastedText).trim();
+      const cleaned = convertUnicodeScripts(normalizeVietnameseText(pastedText)).trim();
       if (!cleaned) {
         throw new Error('Vui lòng dán nội dung đề thi trước khi phân tích.');
       }
@@ -196,7 +197,7 @@ export const ImportExamModal: React.FC<ImportExamModalProps> = ({
 
     if (ext === '.txt' || ext === '.md') {
       const text = await selectedFile.text();
-      const cleaned = normalizeVietnameseText(text).trim();
+      const cleaned = convertUnicodeScripts(normalizeVietnameseText(text)).trim();
       if (!cleaned) {
         throw new Error('Tệp văn bản không có nội dung.');
       }
@@ -373,6 +374,7 @@ export const ImportExamModal: React.FC<ImportExamModalProps> = ({
     let ocrFormulaCount = 0;
     let keptIllustrationCount = 0;
     const illustrationIndexSet = new Set<number>();
+    const unreadFormulaUrls = new Set<string>();
 
     if (globalImages.length > 0 && apiPayload.examText) {
       setStatusMessage(
@@ -456,6 +458,11 @@ export const ImportExamModal: React.FC<ImportExamModalProps> = ({
             .replace(/\s+([,.;:?!])/g, '$1');
         }
         ocrFormulaCount = latexByGlobalIdx.size;
+        formulaIndices.forEach((idx) => {
+          if (!latexByGlobalIdx.has(idx) && !illustrationIndexSet.has(idx)) {
+            unreadFormulaUrls.add(globalImages[idx]);
+          }
+        });
       }
 
       keptIllustrationCount = illustrationIndexSet.size;
@@ -583,7 +590,9 @@ export const ImportExamModal: React.FC<ImportExamModalProps> = ({
       }
       const settings: Record<number, { isIllustration: boolean; width: number; align: 'center' }> = {};
       localImages.forEach((_, idx) => {
-        settings[idx] = { isIllustration: true, width: 280, align: 'center' };
+        // Công thức dạng ảnh mà AI không đọc được vẫn phải nằm cùng dòng với chữ khi xuất Word
+        const isIllustration = !unreadFormulaUrls.has(localImages[idx]);
+        settings[idx] = { isIllustration, width: isIllustration ? 280 : 120, align: 'center' };
       });
       return { text: remappedText, images: localImages, imageSettings: settings };
     };
@@ -859,6 +868,15 @@ export const ImportExamModal: React.FC<ImportExamModalProps> = ({
                 value={pastedText}
                 onChange={(e) => {
                   setPastedText(e.target.value);
+                  if (stage1 !== 'idle') resetProgress();
+                }}
+                onPaste={(e) => {
+                  // Ô nhập chỉ giữ chữ thường: đổi chỉ số trên/dưới trong nội dung dán thành công thức
+                  const converted = htmlScriptsToText(e.clipboardData.getData('text/html'));
+                  if (!converted) return;
+                  e.preventDefault();
+                  const { selectionStart, selectionEnd, value } = e.currentTarget;
+                  setPastedText(value.slice(0, selectionStart) + converted + value.slice(selectionEnd));
                   if (stage1 !== 'idle') resetProgress();
                 }}
                 placeholder={`Dán toàn bộ đề thi tại đây...\nVí dụ:\nPHẦN I. CÂU TRẮC NGHIỆM (3,0 điểm)\nCâu 1. ...\nA. ... B. ... C. ... D. ...`}

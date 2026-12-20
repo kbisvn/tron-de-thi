@@ -2,16 +2,27 @@ import express, { Request, Response } from "express";
 import path from "path";
 import dotenv from "dotenv";
 import { GoogleGenAI } from "@google/genai";
-import { createServer as createViteServer } from "vite";
 import { normalizeVietnameseText } from "./src/utils/vietnameseNormalizer";
 import { standardizeVietnameseExamLatex } from "./src/utils/latexStandardizer";
+import { setupAuth } from "./server/auth";
+import { keepAliveJson } from "./server/keepAlive";
 
 dotenv.config();
 
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
+app.disable("x-powered-by");
 
-app.use(express.json({ limit: "25mb" }));
+// Các mô hình Gemini, thử lần lượt. Đổi bằng biến môi trường GEMINI_MODELS (cách nhau dấu phẩy).
+const GEMINI_MODELS = (process.env.GEMINI_MODELS || "gemini-3.8-flash,gemini-3.5-flash-lite")
+  .split(",")
+  .map((m) => m.trim())
+  .filter(Boolean);
+
+// Đăng nhập đặt trước express.json để người chưa đăng nhập không gửi được dữ liệu lớn lên máy chủ
+setupAuth(app);
+app.use(express.json({ limit: "40mb" }));
+app.use("/api", keepAliveJson);
 
 // Initialize GoogleGenAI client lazily or with check
 function getGeminiClient(): GoogleGenAI {
@@ -28,11 +39,6 @@ function getGeminiClient(): GoogleGenAI {
     },
   });
 }
-
-// Health check
-app.get("/api/health", (_req: Request, res: Response) => {
-  res.json({ status: "ok", timestamp: new Date().toISOString() });
-});
 
 // Font proxy route for Times New Roman MT Std fonts (ensures HTTPS mixed-content safety)
 app.get("/api/fonts/:fontName", async (req: Request, res: Response) => {
@@ -256,7 +262,7 @@ HƯỚNG DẪN ĐẶC BIỆT:
 
     // Call Gemini with candidate models & retry
     let responseText = "";
-    const candidateModels = ["gemini-3.8-flash", "gemini-3.1-flash-lite"];
+    const candidateModels = GEMINI_MODELS;
     let lastError: any = null;
 
     for (const modelName of candidateModels) {
@@ -482,7 +488,7 @@ Trả về JSON định dạng:
     };
 
     const response = await ai.models.generateContent({
-      model: "gemini-3.8-flash",
+      model: GEMINI_MODELS[0],
       contents: JSON.stringify(promptPayload),
       config: {
         systemInstruction: systemPrompt,
@@ -618,7 +624,7 @@ Tối ưu hóa lại cách trình bày câu hỏi cho đề thi in giấy A4 và
     contentParts.push({ text: promptText });
 
     let responseText = "";
-    const candidateModels = ["gemini-3.8-flash", "gemini-3.1-flash-lite"];
+    const candidateModels = GEMINI_MODELS;
     let lastError: any = null;
 
     for (const modelName of candidateModels) {
@@ -728,7 +734,7 @@ function extractHttpStatusAndMessage(err: any): { status: number; message: strin
     return {
       status: 500,
       message:
-        'Chưa cấu hình GEMINI_API_KEY trên máy chủ. Vui lòng kiểm tra mục Settings > Secrets.',
+        'Chưa cấu hình GEMINI_API_KEY trên máy chủ. Vui lòng báo bộ phận CNTT.',
     };
   }
   if (
@@ -748,7 +754,7 @@ function extractHttpStatusAndMessage(err: any): { status: number; message: strin
     return {
       status: 403,
       message:
-        'Khóa API Gemini không hợp lệ hoặc bị từ chối quyền truy cập. Vui lòng kiểm tra Settings > Secrets.',
+        'Khóa API Gemini không hợp lệ hoặc bị từ chối quyền truy cập. Vui lòng báo bộ phận CNTT.',
     };
   }
   if (statusFromErr === 400 || /INVALID_ARGUMENT/i.test(rawMsg)) {
@@ -806,7 +812,8 @@ async function runGeminiStructured<T>(params: {
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
       const interaction = await (ai.interactions.create as any)({
-        model: 'gemini-helium',
+        // Lần thử cuối chuyển sang mô hình dự phòng
+        model: attempt === maxRetries ? GEMINI_MODELS[GEMINI_MODELS.length - 1] : GEMINI_MODELS[0],
         system_instruction: params.systemInstruction,
         input: params.input,
         store: false,
@@ -1151,6 +1158,7 @@ Nhiệm vụ (BƯỚC 1): Đọc toàn bộ đề thi được cung cấp và tr
      * Đối với câu có 4 phương án A, B, C, D: questionFormat = "Trắc nghiệm".
      * Đối với câu điền đáp số/kết quả ngắn (không có A, B, C, D và không phải tự luận trình bày): questionFormat = "Trả lời ngắn".
      * QUY TẮC BẮT BUỘC VỀ BẢNG BIỂU, CÔNG THỨC TOÁN & HÌNH ẢNH:
+       - Công thức toán, lý, hóa trong PDF hoặc còn ở dạng chữ thường: viết thành LaTeX đặt trong $...$ (phân số \\frac{}{}, căn \\sqrt{}, vectơ \\vec{}...). Mọi chỉ số trên và chỉ số dưới cũng viết như công thức: x² -> $x^{2}$, H₂SO₄ -> $\\mathrm{H_{2}SO_{4}}$, cm³ -> $\\mathrm{cm^{3}}$, u₁ -> $u_{1}$.
        - Nếu đề gốc có công thức LaTeX $...$ hoặc $$...$$ (đã chuyển đổi từ MathType): BẮT BUỘC GIỮ NGUYÊN CHÍNH XÁC từng ký tự công thức đó ngay trong "text" đúng vị trí (không xóa, không bỏ dấu $, không tự sửa số liệu).
        - Nếu đề gốc có BẢNG SỐ LIỆU / BẢNG BIỂU (dạng \\begin{tabular}...\\end{tabular}, <table>...</table> hoặc bảng trong PDF): BẮT BUỘC GIỮ NGUYÊN cấu trúc bảng dạng \\begin{tabular}{|c|c|...}\\n\\hline\\nCột 1 & Cột 2 \\\\\\n\\hline\\nGiá trị 1 & Giá trị 2 \\\\\\n\\hline\\n\\end{tabular} ngay trong "text" đúng vị trí! TUYỆT ĐỐI KHÔNG được tóm tắt hay chuyển bảng thành câu văn dạng dấu ":" và ";" (ví dụ KHÔNG viết "EU: 15276; Hoa Kỳ: 20937")!
        - Nếu đề gốc có thẻ hình ảnh [img:0], [img:1], ...: BẮT BUỘC GIỮ NGUYÊN chính xác các thẻ [img:X] đó ngay đúng vị trí trong "text" (không xóa, không đổi số X).
@@ -1962,6 +1970,7 @@ async function startServer() {
   try {
     if (process.env.NODE_ENV !== "production") {
       const isHmrDisabled = process.env.DISABLE_HMR === "true";
+      const { createServer: createViteServer } = await import("vite");
       const vite = await createViteServer({
         server: {
           middlewareMode: true,

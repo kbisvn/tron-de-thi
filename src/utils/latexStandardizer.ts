@@ -67,6 +67,17 @@ const PHYSICAL_UNITS = [
 ];
 
 /**
+ * Ký hiệu hạt nhân ^{235}_{92}U. Chỉ nhận khi hai chỉ số KHÔNG gắn vào ký tự đứng trước,
+ * để không nhầm với cận tích phân \int_{0}^{1}xdx hay chỉ số x_{1}^{2}y.
+ */
+const NUCLIDE_PATTERN =
+  /(?:\{\}|(?<![A-Za-z0-9}\])'|]))\s*(?:\^\{?(\d+)\}?\s*_\{?(\d+)\}?|_\{?(\d+)\}?\s*\^\{?(\d+)\}?)\s*(?:\\(?:text|mathrm|mathbf)\{([A-Za-z]+)\}|([A-Z][a-z]?|[npe])(?![A-Za-z]))/g;
+
+function isNuclideSymbol(sym: string): boolean {
+  return /^[npeXYAB]$/.test(sym) || CHEMICAL_ELEMENTS.includes(sym);
+}
+
+/**
  * Chuẩn hóa biểu thức nằm trong chế độ toán LaTeX ($...$ hoặc $$...$$)
  */
 export function standardizeMathExpression(math: string): string {
@@ -75,10 +86,12 @@ export function standardizeMathExpression(math: string): string {
   // 1. Ký hiệu hạt nhân trong math mode:
   // Chuyển {}^{A}_{Z}X, ^{A}_{Z}X, _{Z}^{A}X, \prescript{A}{Z}{X} thành \prescript{A}{Z}{\mathrm{X}}
   m = m.replace(
-    /(?:\{?\s*\^\{?(\d+)\}?\s*_\{?(\d+)\}?|\^\{?(\d+)\}?\s*_\{?(\d+)\}?|_\{?(\d+)\}?\s*\^\{?(\d+)\}?)\s*(?:\\(?:text|mathrm|mathbf))?\{?([A-Za-z]+)\}?/g,
-    (_, a1, z1, a2, z2, z3, a3, sym) => {
-      const a = a1 || a2 || a3;
-      const z = z1 || z2 || z3;
+    NUCLIDE_PATTERN,
+    (match, a1, z1, z2, a2, sym1, sym2) => {
+      const a = a1 || a2;
+      const z = z1 || z2;
+      const sym = sym1 || sym2;
+      if (!isNuclideSymbol(sym)) return match;
       return `\\prescript{${a}}{${z}}{\\mathrm{${sym}}}`;
     }
   );
@@ -134,10 +147,12 @@ export function standardizeMathExpression(math: string): string {
   
   // Dạng: số theo sau bởi đơn vị (ví dụ: 200\text{ MeV} hoặc 200 MeV hoặc 200\mathrm{MeV})
   const numWithUnitRegex = new RegExp(
-    `(\\d+(?:\\{,\\}\\d+)?(?:\\s*(?:\\\\times|\\\\cdot)\\s*10\\^\\{?[\\-\\+]?\\d+\\}?)?)\\s*(?:\\\\text|\\\\mathrm)?\\s*\\{?\\s*(${unitListRegex})\\s*\\}?`,
+    // Đơn vị phải nằm trọn trong \text{}/\mathrm{}, hoặc đứng riêng sau khoảng trắng. Không đụng tới
+    // "2m" trong \frac{2m}{3} hay "3max": đó là tích của số với tham số, không phải mét.
+    `(\\d+(?:\\{,\\}\\d+)?(?:\\s*(?:\\\\times|\\\\cdot)\\s*10\\^(?:\\{[\\-\\+]?\\d+\\}|\\d+))?)(?:\\s*\\\\(?:text|mathrm)\\s*\\{\\s*(${unitListRegex})\\s*\\}|\\s+(${unitListRegex})(?![A-Za-z0-9_^{(]))`,
     'g'
   );
-  m = m.replace(numWithUnitRegex, '$1\\,\\mathrm{$2}');
+  m = m.replace(numWithUnitRegex, (_, num, u1, u2) => `${num}\\,\\mathrm{${u1 || u2}}`);
 
   // Xử lý đơn vị nhiệt độ: ^\circ C hoặc ^0C -> ^\circ\mathrm{C}
   m = m.replace(/\^0\s*C|\^\\circ\s*C|\^\\circ\s*\\text\{C\}|\^\\circ\s*\\mathrm\{C\}/g, '^\\circ\\mathrm{C}');
@@ -178,6 +193,34 @@ export function standardizeVietnameseExamLatex(text: string): {
   if (!text) return { standardized: '', corrections: [] };
 
   const corrections: LatexCorrection[] = [];
+  // Các quy tắc cho văn bản thô chỉ chạy NGOÀI $...$, nếu không sẽ sinh ra $ lồng trong $ và hỏng công thức
+  const standardized = text
+    .split(/(\$\$[\s\S]*?\$\$|\$[^\$\n]+?\$)/g)
+    .map((part) => {
+      if (/^\$[\s\S]+\$$/.test(part)) return standardizeMathBlock(part, corrections);
+      return standardizeRawText(part, corrections);
+    })
+    .join('');
+  return { standardized, corrections };
+}
+
+function standardizeMathBlock(mathBlock: string, corrections: LatexCorrection[]): string {
+  const isDisplay = mathBlock.startsWith('$$');
+  const rawMath = isDisplay ? mathBlock.slice(2, -2) : mathBlock.slice(1, -1);
+  const math = standardizeMathExpression(rawMath);
+  const corrected = isDisplay ? `$$${math}$$` : `$${math}$`;
+  if (rawMath !== math) {
+    corrections.push({
+      original: mathBlock,
+      corrected,
+      reason: 'Chuẩn hóa công thức Toán - Lý - Hóa trong chế độ toán',
+    });
+  }
+  return corrected;
+}
+
+function standardizeRawText(text: string, corrections: LatexCorrection[]): string {
+  if (!text) return '';
   let s = text;
 
   // --------------------------------------------------------------------------
@@ -189,10 +232,11 @@ export function standardizeVietnameseExamLatex(text: string): {
   // --------------------------------------------------------------------------
 
   // 1a. Dạng LaTeX thô chưa chuẩn: ^{235}_{92}U, {}^{235}_{92}\text{U}, _{92}^{235}U
-  const nuclearLatexPattern = /(?:\$)?(?:\{?\s*\^\{?(\d+)\}?\s*_\{?(\d+)\}?|\^\{?(\d+)\}?\s*_\{?(\d+)\}?|_\{?(\d+)\}?\s*\^\{?(\d+)\}?)\s*(?:\\(?:text|mathrm|mathbf))?\{?([A-Za-z]+)\}?(?:\$)?/g;
-  s = s.replace(nuclearLatexPattern, (match, a1, z1, a2, z2, z3, a3, sym) => {
-    const a = a1 || a2 || a3;
-    const z = z1 || z2 || z3;
+  s = s.replace(NUCLIDE_PATTERN, (match, a1, z1, z2, a2, sym1, sym2) => {
+    const a = a1 || a2;
+    const z = z1 || z2;
+    const sym = sym1 || sym2;
+    if (!isNuclideSymbol(sym)) return match;
     const corrected = `$\\prescript{${a}}{${z}}{\\mathrm{${sym}}}$`;
     corrections.push({
       original: match,
@@ -311,24 +355,6 @@ export function standardizeVietnameseExamLatex(text: string): {
   });
 
   // --------------------------------------------------------------------------
-  // BƯỚC 3: Xử lý các khối Math Mode sẵn có ($...$ hoặc $$...$$)
-  // --------------------------------------------------------------------------
-  const mathBlockRegex = /(\$\$[\s\S]*?\$\$|\$[^\$\n]+?\$)/g;
-  s = s.replace(mathBlockRegex, (mathBlock) => {
-    const isDisplay = mathBlock.startsWith('$$');
-    const rawMath = isDisplay ? mathBlock.slice(2, -2) : mathBlock.slice(1, -1);
-    const standardizedMath = standardizeMathExpression(rawMath);
-    if (rawMath !== standardizedMath) {
-      corrections.push({
-        original: mathBlock,
-        corrected: isDisplay ? `$$${standardizedMath}$$` : `$${standardizedMath}$`,
-        reason: 'Chuẩn hóa công thức Toán - Lý - Hóa trong chế độ toán',
-      });
-    }
-    return isDisplay ? `$$${standardizedMath}$$` : `$${standardizedMath}$`;
-  });
-
-  // --------------------------------------------------------------------------
   // BƯỚC 4: Xử lý công thức hóa học thông thường ngoài math mode:
   // H2O, CO2, NaCl, CaCO3, H2SO4, HCl, NaOH, O2, N2, H2
   // --------------------------------------------------------------------------
@@ -348,8 +374,9 @@ export function standardizeVietnameseExamLatex(text: string): {
   ];
 
   rawChemicals.forEach((item) => {
-    if (item.raw.test(s)) {
-      s = s.replace(item.raw, item.latex);
+    if (s.search(item.raw) >= 0) {
+      // hàm thay thế: "$" trong chuỗi thay thế có nghĩa riêng
+      s = s.replace(item.raw, () => item.latex);
       corrections.push({
         original: item.name,
         corrected: item.latex,
@@ -358,8 +385,5 @@ export function standardizeVietnameseExamLatex(text: string): {
     }
   });
 
-  return {
-    standardized: s,
-    corrections,
-  };
+  return s;
 }
