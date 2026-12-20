@@ -87,9 +87,13 @@ export function setupAuth(app: Express): void {
   const domains = (process.env.ALLOWED_EMAIL_DOMAINS || "kbis.edu.vn")
     .split(",").map((d) => d.trim().toLowerCase().replace(/^@|^\*\./, "")).filter(Boolean);
   let secret = process.env.SESSION_SECRET || "";
-  if (secret.length < 32) {
-    if (production) throw new Error("Thiếu SESSION_SECRET (cần ít nhất 32 ký tự ngẫu nhiên).");
-    secret = crypto.randomBytes(32).toString("hex");
+  if (secret && secret.length < 32) throw new Error("SESSION_SECRET cần ít nhất 32 ký tự ngẫu nhiên.");
+  if (!secret) {
+    // Không đặt riêng thì suy ra từ Client Secret, nên khởi động lại không làm mọi người bị đăng xuất.
+    // Chưa có cả hai thì chưa ai đăng nhập được, khóa tạm là đủ.
+    secret = clientSecret
+      ? crypto.createHmac("sha256", clientSecret).update("kbis-exam/session/v1").digest("hex")
+      : crypto.randomBytes(32).toString("hex");
   }
   if (production && !/^https?:\/\//.test(appUrl)) throw new Error("Thiếu APP_URL, ví dụ https://exam.kbis.edu.vn");
 

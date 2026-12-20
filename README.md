@@ -14,7 +14,7 @@ bun run build && bun run start                      # production, cần đủ bi
 ## Triển khai bằng Coolify
 
 1. Tạo ứng dụng từ kho này, Build Pack **Dockerfile**, cổng **3000**, tên miền `exam.kbis.edu.vn`.
-2. Nhập các biến môi trường trong `.env.example`. Thiếu `SESSION_SECRET` hoặc `APP_URL` thì ứng dụng không khởi động.
+2. Nhập các biến môi trường trong `.env.example`. Thiếu `APP_URL` thì ứng dụng không khởi động.
 3. Kiểm tra sức khỏe: `GET /api/health`.
 
 Ứng dụng không lưu đề thi trên máy chủ, nên không cần ổ đĩa lâu dài.
